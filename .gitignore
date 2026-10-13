@@ -1,13 +1,3 @@
-# Environment variables
-.env
-**/.env
-
-# macOS
-.DS_Store
-**/.DS_Store
-
-# Local data and models
 backend/src/data/
-
-# Compiled binaries
-backend/src/athena
+**/.DS_Store
+**/.env
