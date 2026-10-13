@@ -1,0 +1,282 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Athena</title>
+<style>
+* { margin:0; padding:0; box-sizing:border-box; }
+body { font-family:-apple-system,BlinkMacSystemFont,sans-serif; background:#0b0e14; color:#e6e6e6; min-height:100vh; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:20px; padding:24px; }
+h1 { font-size:22px; font-weight:600; }
+#mic { width:120px; height:120px; border-radius:50%; border:none; background:#1f6feb; color:#fff; font-size:26px; cursor:pointer; transition:transform .15s; outline:none; user-select:none; line-height:1.3; }
+#mic:hover:not(:disabled) { transform:scale(1.05); }
+#mic:disabled { opacity:.5; cursor:default; }
+#mic.rec { background:#e5484d; animation:pulse 1.2s infinite; }
+@keyframes pulse { 0%{box-shadow:0 0 0 0 rgba(229,72,77,.5)} 70%{box-shadow:0 0 0 22px rgba(229,72,77,0)} 100%{box-shadow:0 0 0 0 rgba(229,72,77,0)} }
+#status { font-size:14px; color:#8b949e; min-height:20px; text-align:center; max-width:560px; }
+#tests { display:flex; gap:8px; flex-wrap:wrap; justify-content:center; }
+.tbtn { padding:8px 14px; border-radius:8px; border:1px solid #263340; background:#0f141b; color:#e6e6e6; font-size:13px; cursor:pointer; }
+.tbtn:hover { border-color:#388bfd; }
+#appr { width:100%; max-width:560px; display:flex; flex-direction:column; gap:10px; }
+.appr { display:flex; gap:8px; align-items:center; background:#141b08; border:1px solid #8a6d1b; border-radius:12px; padding:10px 14px; font-size:14px; }
+.appr span { flex:1; }
+.appr button { padding:8px 14px; border-radius:8px; border:none; font-size:13px; font-weight:700; cursor:pointer; }
+.appr .ok { background:#238636; color:#fff; }
+.appr .no { background:#5a1e22; color:#fff; }
+#log { width:100%; max-width:560px; display:flex; flex-direction:column; gap:10px; max-height:300px; overflow-y:auto; }
+.msg { padding:12px 16px; border-radius:12px; font-size:15px; line-height:1.5; white-space:pre-wrap; }
+.user { background:#1c2a3a; align-self:flex-end; max-width:85%; }
+.athena { background:#1a222c; align-self:flex-start; max-width:85%; border:1px solid #263340; }
+#chat { display:flex; gap:8px; width:100%; max-width:560px; }
+#chat input { flex:1; padding:12px 16px; border-radius:10px; border:1px solid #263340; background:#0f141b; color:#e6e6e6; font-size:15px; outline:none; }
+#chat button { padding:12px 20px; border-radius:10px; border:none; background:#1f6feb; color:#fff; font-size:15px; cursor:pointer; }
+</style>
+</head>
+<body>
+<h1>Athena</h1>
+<button id="mic">🎤<br><small>Konuş</small></button>
+<div id="status">Düğmeye bir kez tıkla, konuş, bitirince tekrar tıkla</div>
+<div id="tests">
+<button class="tbtn" id="tg">Telegram test</button>
+<button class="tbtn" id="sl">Slack test</button>
+<button class="tbtn" id="dc">Discord test</button>
+</div>
+<div id="appr"></div>
+<div id="log"></div>
+<form id="chat"><input id="text" placeholder="Yazmak istersen..." autocomplete="off"><button>Gönder</button></form>
+<script>
+const mic = document.getElementById('mic');
+const status = document.getElementById('status');
+const log = document.getElementById('log');
+const seen = new Set();
+let lastRecent = Math.floor(Date.now() / 1000);
+let recorder = null, chunks = [], recording = false, stream = null, busy = false, timer = null, sec = 0;
+
+function addMsg(cls, text) {
+  const div = document.createElement('div');
+  div.className = 'msg ' + cls;
+  div.textContent = text;
+  log.appendChild(div);
+  log.scrollTop = log.scrollHeight;
+}
+
+function setMic(rec) {
+  mic.innerHTML = rec ? '⏹<br><small>Gönder</small>' : '🎤<br><small>Konuş</small>';
+  mic.classList.toggle('rec', rec);
+}
+
+async function toggleRec() {
+  if (busy) return;
+  if (recording) { stopRec(); return; }
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  } catch (e) {
+    status.textContent = 'Mikrofon izni verilmedi';
+    return;
+  }
+  const mime = MediaRecorder.isTypeSupported('audio/webm') ? 'audio/webm' : 'audio/mp4';
+  recorder = new MediaRecorder(stream, { mimeType: mime });
+  chunks = [];
+  recorder.ondataavailable = e => { if (e.data.size > 0) chunks.push(e.data); };
+  recorder.onstop = sendAudio;
+  recorder.start();
+  recording = true;
+  sec = 0;
+  setMic(true);
+  timer = setInterval(() => { sec++; status.textContent = 'Kaydediyorum: ' + sec + ' sn — bitirince tekrar tıkla'; }, 1000);
+  status.textContent = 'Konuş — bitirince tekrar tıkla';
+}
+
+function stopRec() {
+  if (!recording) return;
+  recording = false;
+  clearInterval(timer);
+  setMic(false);
+  recorder.stop();
+  stream.getTracks().forEach(t => t.stop());
+}
+
+async function sendAudio() {
+  const blob = new Blob(chunks, { type: recorder.mimeType });
+  if (blob.size < 2000) {
+    status.textContent = 'Kayıt çok kısa, tekrar dene';
+    return;
+  }
+  busy = true;
+  mic.disabled = true;
+  status.textContent = 'Düşünüyorum...';
+  const name = blob.type.includes('mp4') ? 'voice.mp4' : 'voice.webm';
+  const form = new FormData();
+  form.append('audio', blob, name);
+  form.append('session', 'voice');
+  try {
+    const res = await fetch('/api/voice', { method: 'POST', body: form });
+    await processResponse(res);
+  } catch (e) {
+    addMsg('athena', 'Hata: ' + e.message);
+  }
+  busy = false;
+  mic.disabled = false;
+  status.textContent = '';
+}
+
+async function processResponse(res) {
+  const transcript = decodeURIComponent(res.headers.get('X-Transcript') || '');
+  const reply = decodeURIComponent(res.headers.get('X-Reply') || '');
+  if (transcript) addMsg('user', transcript);
+  const ct = res.headers.get('Content-Type') || '';
+  if (ct.includes('audio')) {
+    if (reply) addMsg('athena', reply);
+    await playAudio(await res.blob());
+  } else {
+    const data = await res.json();
+    addMsg('athena', (data.reply || data.error || 'hata') + (data.tts_error ? ' (tts hatası: ' + data.tts_error + ')' : ''));
+    if (data.reply) speakFallback(data.reply);
+  }
+}
+
+function playAudio(blob) {
+  return new Promise(resolve => {
+    const url = URL.createObjectURL(blob);
+    const a = new Audio(url);
+    let done = false;
+    const fin = () => { if (done) return; done = true; URL.revokeObjectURL(url); resolve(); };
+    a.onended = fin;
+    a.onerror = fin;
+    setTimeout(fin, 60000);
+    a.play().catch(fin);
+  });
+}
+
+function speakFallback(text) {
+  try {
+    const u = new SpeechSynthesisUtterance(text);
+    u.lang = 'tr-TR';
+    speechSynthesis.speak(u);
+  } catch (e) {}
+}
+
+async function speakServer(t) {
+  if (!t) return;
+  if (t.length > 1000) { speakFallback(t); return; }
+  try {
+    const res = await fetch('/api/speech', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: t }) });
+    const ct = res.headers.get('Content-Type') || '';
+    if (res.ok && ct.includes('audio')) { await playAudio(await res.blob()); return; }
+  } catch (e) {}
+  speakFallback(t);
+}
+
+async function runTest(ep) {
+  status.textContent = 'Test ediliyor...';
+  try {
+    const res = await fetch(ep, { method: 'POST' });
+    const data = await res.json();
+    if (res.ok) addMsg('athena', 'Test başarılı, mesajı kontrol et.');
+    else addMsg('athena', 'Test hatası: ' + (data.error || 'bilinmeyen'));
+  } catch (e) {
+    addMsg('athena', 'Test hatası: ' + e.message);
+  }
+  status.textContent = '';
+}
+
+mic.addEventListener('click', toggleRec);
+document.getElementById('tg').addEventListener('click', () => runTest('/api/test/telegram'));
+document.getElementById('sl').addEventListener('click', () => runTest('/api/test/slack'));
+document.getElementById('dc').addEventListener('click', () => runTest('/api/test/discord'));
+
+async function loadApprovals() {
+  try {
+    const res = await fetch('/api/approvals');
+    if (!res.ok) return;
+    const list = await res.json();
+    const box = document.getElementById('appr');
+    box.innerHTML = '';
+    list.forEach(a => {
+      const div = document.createElement('div');
+      div.className = 'appr';
+      const sp = document.createElement('span');
+      sp.textContent = a.summary + ' (' + a.id + ')';
+      const ok = document.createElement('button');
+      ok.className = 'ok';
+      ok.textContent = 'Onayla';
+      ok.addEventListener('click', () => decide(a.id, 'approve'));
+      const no = document.createElement('button');
+      no.className = 'no';
+      no.textContent = 'Reddet';
+      no.addEventListener('click', () => decide(a.id, 'deny'));
+      div.appendChild(sp);
+      div.appendChild(ok);
+      div.appendChild(no);
+      box.appendChild(div);
+    });
+  } catch (e) {}
+}
+
+async function decide(id, decision) {
+  seen.add(id);
+  try {
+    const res = await fetch('/api/approvals', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: id, decision: decision })
+    });
+    const data = await res.json();
+    if (data.result) { addMsg('athena', data.result); speakServer(data.result); }
+    else if (data.denied) addMsg('athena', 'İstek reddedildi.');
+    else addMsg('athena', 'Hata: ' + (data.error || 'bilinmeyen'));
+  } catch (e) {
+    addMsg('athena', 'Hata: ' + e.message);
+  }
+  loadApprovals();
+}
+
+setInterval(() => { loadApprovals(); pollRecent(); }, 4000);
+loadApprovals();
+pollRecent();
+
+async function pollRecent() {
+  try {
+    const res = await fetch('/api/approvals/recent?since=' + Math.max(0, lastRecent - 5));
+    if (!res.ok) return;
+    const list = await res.json();
+    list.forEach(a => {
+      if (a.at > lastRecent) lastRecent = a.at;
+      if (seen.has(a.id)) return;
+      seen.add(a.id);
+      const text = a.denied ? (a.summary + ' reddedildi.') : ((a.summary ? a.summary + ': ' : '') + (a.result || 'tamam'));
+      addMsg('athena', text);
+      speakServer(text);
+    });
+  } catch (e) {}
+}
+
+document.getElementById('chat').addEventListener('submit', async e => {
+  e.preventDefault();
+  const input = document.getElementById('text');
+  const msg = input.value.trim();
+  if (!msg || busy) return;
+  input.value = '';
+  addMsg('user', msg);
+  busy = true;
+  mic.disabled = true;
+  status.textContent = 'Düşünüyorum...';
+  try {
+    const res = await fetch('/api/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message: msg, session: 'web' })
+    });
+    const data = await res.json();
+    addMsg('athena', data.reply || data.error || 'hata');
+    speakServer(data.reply || '');
+  } catch (err) {
+    addMsg('athena', 'Hata: ' + err.message);
+  }
+  busy = false;
+  mic.disabled = false;
+  status.textContent = '';
+});
+</script>
+</body>
+</html>
