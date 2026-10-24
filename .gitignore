@@ -1,3 +1,14 @@
 backend/src/data/
 **/.DS_Store
 **/.env
+backend.zip
+backend/src/athena
+backend/src/src
+backend/src/webdist/
+builds/
+app/builds/
+electron/node_modules/
+electron/dist_electron/
+electron/bin/
+frontend/node_modules/
+frontend/dist/

@@ -22,13 +22,17 @@ import (
 )
 
 type Server struct {
-	cfg     *Config
-	agent   *Agent
-	monitor *Monitor
-	sched   *Scheduler
-	log     *slog.Logger
-	up      websocket.Upgrader
-	lim     *rateLimiter
+	cfg           *Config
+	agent         *Agent
+	monitor       *Monitor
+	sched         *Scheduler
+	log           *slog.Logger
+	up            websocket.Upgrader
+	lim           *rateLimiter
+	phone         phoneRuntime
+	routesHandler http.Handler
+	accMu         sync.RWMutex
+	accURLs       []string
 }
 
 func NewServer(cfg *Config, a *Agent, m *Monitor, s *Scheduler, log *slog.Logger) *Server {
@@ -47,12 +51,52 @@ func NewServer(cfg *Config, a *Agent, m *Monitor, s *Scheduler, log *slog.Logger
 	return srv
 }
 
+func (s *Server) AddAccessURL(u string) {
+	u = strings.TrimSpace(u)
+	if u == "" {
+		return
+	}
+	s.accMu.Lock()
+	defer s.accMu.Unlock()
+	for _, e := range s.accURLs {
+		if e == u {
+			return
+		}
+	}
+	s.accURLs = append(s.accURLs, u)
+}
+
+func (s *Server) RemoveAccessURL(u string) {
+	u = strings.TrimSpace(u)
+	if u == "" {
+		return
+	}
+	s.accMu.Lock()
+	defer s.accMu.Unlock()
+	kept := s.accURLs[:0]
+	for _, e := range s.accURLs {
+		if e != u {
+			kept = append(kept, e)
+		}
+	}
+	s.accURLs = kept
+}
+
+func (s *Server) AccessURLs() []string {
+	s.accMu.RLock()
+	defer s.accMu.RUnlock()
+	out := make([]string, len(s.accURLs))
+	copy(out, s.accURLs)
+	return out
+}
+
 type rateLimiter struct {
 	mu      sync.Mutex
 	hits    map[string][]int64
 	window  int64
 	strict  int
 	relaxed int
+	fast    int
 }
 
 func newRateLimiter() *rateLimiter {
@@ -61,14 +105,22 @@ func newRateLimiter() *rateLimiter {
 		window:  60,
 		strict:  60,
 		relaxed: 300,
+		fast:    1800,
 	}
 }
 
 func (l *rateLimiter) allow(ip string, strict bool) (bool, int64) {
-	limit := l.relaxed
 	if strict {
-		limit = l.strict
+		return l.take(ip+"|strict", l.strict)
 	}
+	return l.take(ip+"|relaxed", l.relaxed)
+}
+
+func (l *rateLimiter) allowFast(ip string) (bool, int64) {
+	return l.take(ip+"|fast", l.fast)
+}
+
+func (l *rateLimiter) take(ip string, limit int) (bool, int64) {
 	now := time.Now().Unix()
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -117,17 +169,28 @@ func (s *Server) originAllowed(r *http.Request) bool {
 		}
 	}
 	u, err := url.Parse(origin)
-	if err != nil || u.Host == "" {
+	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
 		return false
 	}
 	if u.Host == r.Host {
 		return true
 	}
-	switch strings.ToLower(u.Hostname()) {
-	case "localhost", "127.0.0.1", "::1":
+	return localNetworkHost(u.Hostname())
+}
+
+func localNetworkHost(host string) bool {
+	host = strings.ToLower(strings.Trim(host, "[]"))
+	if host == "localhost" {
 		return true
 	}
-	return false
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() {
+			return true
+		}
+		v4 := ip.To4()
+		return v4 != nil && v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127
+	}
+	return strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".ts.net")
 }
 
 func (s *Server) Routes() http.Handler {
@@ -139,6 +202,7 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("/api/web/open", s.handleWebOpen)
 	mux.HandleFunc("/api/web/ping", s.handleWebPing)
 	mux.HandleFunc("/api/system", s.handleSystem)
+	mux.HandleFunc("/api/platform", s.handlePlatform)
 	mux.HandleFunc("/api/scheduler", s.handleScheduler)
 	mux.HandleFunc("/api/scheduler/", s.handleSchedulerItem)
 	mux.HandleFunc("/api/test/telegram", s.handleTestTelegram)
@@ -146,6 +210,47 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("/api/test/discord", s.handleTestDiscord)
 	mux.HandleFunc("/api/approvals", s.handleApprovals)
 	mux.HandleFunc("/api/approvals/recent", s.handleApprovalsRecent)
+	mux.HandleFunc("/api/config/keys", s.handleConfigKeys)
+	mux.HandleFunc("/api/memory", s.handleMemory)
+	mux.HandleFunc("/api/memory/", s.handleMemoryItem)
+	mux.HandleFunc("/api/sessions", s.handleSessions)
+	mux.HandleFunc("/api/sessions/", s.handleSessionItem)
+	mux.HandleFunc("/api/folders", s.handleFolders)
+	mux.HandleFunc("/api/folders/", s.handleFolderItem)
+	mux.HandleFunc("/api/providers", s.handleProviders)
+	mux.HandleFunc("/api/providers/", s.handleProviderItem)
+	mux.HandleFunc("/api/providers/test/", s.handleProviderTest)
+	mux.HandleFunc("/api/widgets", s.handleWidgets)
+	mux.HandleFunc("/api/widgets/", s.handleWidgetItem)
+	mux.HandleFunc("/api/weather", s.handleWeather)
+	mux.HandleFunc("/api/dir", s.handleDir)
+	mux.HandleFunc("/api/calendar", s.handleCalendar)
+	mux.HandleFunc("/api/calendar/", s.handleCalendarItem)
+	mux.HandleFunc("/api/games", s.handleGames)
+	mux.HandleFunc("/api/games/status", s.handleGamesStatus)
+	mux.HandleFunc("/api/games/launch", s.handleGamesLaunch)
+	mux.HandleFunc("/api/control/status", s.handleControlStatus)
+	mux.HandleFunc("/api/control/screen", s.handleControlScreen)
+	mux.HandleFunc("/api/control/screenshot", s.handleControlScreenshot)
+	mux.HandleFunc("/api/control/volume", s.handleControlVolume)
+	mux.HandleFunc("/api/control/media", s.handleControlMedia)
+	mux.HandleFunc("/api/control/power", s.handleControlPower)
+	mux.HandleFunc("/api/control/apps", s.handleControlApps)
+	mux.HandleFunc("/api/control/app", s.handleControlApp)
+	mux.HandleFunc("/api/control/open", s.handleControlOpen)
+	mux.HandleFunc("/api/control/reveal", s.handleControlReveal)
+	mux.HandleFunc("/api/control/youtube", s.handleControlYouTube)
+	mux.HandleFunc("/api/control/search", s.handleControlSearch)
+	mux.HandleFunc("/api/control/settings", s.handleControlSettings)
+	mux.HandleFunc("/api/control/clipboard", s.handleControlClipboard)
+	mux.HandleFunc("/api/control/type", s.handleControlType)
+	mux.HandleFunc("/api/control/key", s.handleControlKey)
+	mux.HandleFunc("/api/control/mouse", s.handleControlMouse)
+	mux.HandleFunc("/api/control/files", s.handleControlFiles)
+	mux.HandleFunc("/api/control/files/upload", s.handleControlUpload)
+	mux.HandleFunc("/api/control/files/download", s.handleControlDownload)
+	mux.HandleFunc("/api/control/files/send", s.handleControlSend)
+	mux.HandleFunc("/api/phone", s.handlePhone)
 	mux.HandleFunc("/ws/system", s.handleWS)
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
@@ -157,7 +262,9 @@ func (s *Server) Routes() http.Handler {
 	var h http.Handler = mux
 	h = s.authMiddleware(h)
 	h = s.corsMiddleware(h)
-	return logMiddleware(s.log, h)
+	h = logMiddleware(s.log, h)
+	s.routesHandler = h
+	return h
 }
 
 func (s *Server) corsMiddleware(next http.Handler) http.Handler {
@@ -172,6 +279,7 @@ func (s *Server) corsMiddleware(next http.Handler) http.Handler {
 			w.Header().Set("Vary", "Origin")
 			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
 			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Api-Key")
+			w.Header().Set("Access-Control-Expose-Headers", "X-Transcript, X-Reply, X-Screen-Width, X-Screen-Height, X-Frame-Width, X-Frame-Height, X-Frame-At")
 			w.Header().Set("Access-Control-Max-Age", "600")
 		}
 		if r.Method == http.MethodOptions {
@@ -197,7 +305,7 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		if r.URL.Path == "/" || r.URL.Path == "/health" {
+		if r.URL.Path == "/health" || (!strings.HasPrefix(r.URL.Path, "/api/") && !strings.HasPrefix(r.URL.Path, "/ws/")) {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -217,6 +325,16 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 
 func (s *Server) checkRate(w http.ResponseWriter, r *http.Request, strict bool) bool {
 	ok, wait := s.lim.allow(clientIP(r), strict)
+	if !ok {
+		w.Header().Set("Retry-After", strconv.FormatInt(wait, 10))
+		writeErr(w, 429, fmt.Sprintf("rate limit exceeded, retry in %d seconds", wait))
+		return false
+	}
+	return true
+}
+
+func (s *Server) checkRateFast(w http.ResponseWriter, r *http.Request) bool {
+	ok, wait := s.lim.allowFast(clientIP(r))
 	if !ok {
 		w.Header().Set("Retry-After", strconv.FormatInt(wait, 10))
 		writeErr(w, 429, fmt.Sprintf("rate limit exceeded, retry in %d seconds", wait))
@@ -310,6 +428,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Message string `json:"message"`
 		Session string `json:"session"`
+		Model   string `json:"model"`
 	}
 	if !decodeJSON(w, r, 32<<10, &req) {
 		return
@@ -321,9 +440,9 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	}
 	req.Session = cleanSession(req.Session)
 	s.log.Info("chat", "session", req.Session, "message", logClean(req.Message))
-	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 150*time.Second)
 	defer cancel()
-	reply, err := s.agent.Run(ctx, req.Session, req.Message)
+	reply, err := s.agent.Run(ctx, req.Session, req.Message, req.Model)
 	if err != nil {
 		s.log.Error("chat agent failed", "err", err)
 		writeErr(w, 500, "assistant unavailable")
@@ -385,7 +504,7 @@ func (s *Server) handleVoice(w http.ResponseWriter, r *http.Request) {
 	if text == "" {
 		reply = "Seni duyamadım, tekrar söyleyebilir misin?"
 	} else {
-		reply, err = s.agent.Run(ctx, session, text)
+		reply, err = s.agent.Run(ctx, session, text, "")
 		if err != nil {
 			s.log.Error("voice agent failed", "err", err)
 			writeErr(w, 500, "assistant unavailable")
@@ -575,6 +694,7 @@ func (s *Server) handleApprovals(w http.ResponseWriter, r *http.Request) {
 		if len(s.agent.sessions[ap.Session]) > 24 {
 			s.agent.sessions[ap.Session] = s.agent.sessions[ap.Session][len(s.agent.sessions[ap.Session])-24:]
 		}
+		s.agent.sess.Save(ap.Session, s.agent.sessions[ap.Session])
 		s.agent.mu.Unlock()
 		writeJSON(w, 200, map[string]any{"ok": true, "result": result})
 	default:
@@ -668,7 +788,31 @@ func (s *Server) handleSystem(w http.ResponseWriter, r *http.Request) {
 	if !s.checkRate(w, r, false) {
 		return
 	}
-	writeJSON(w, 200, s.monitor.Latest())
+	report := accessReport{
+		Bind:      s.cfg.Bind,
+		Port:      s.cfg.Port,
+		Tailscale: inCGNAT(net.ParseIP(s.cfg.Bind)),
+		URLs:      s.AccessURLs(),
+	}
+	if len(report.URLs) == 0 {
+		report.URLs = announceURLs(s.cfg.Bind, s.cfg.Port)
+	}
+	resp := struct {
+		SystemSnapshot
+		Access accessReport `json:"access"`
+	}{s.monitor.Latest(), report}
+	writeJSON(w, 200, resp)
+}
+
+func (s *Server) handlePlatform(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeErr(w, 405, "method not allowed")
+		return
+	}
+	if !s.checkRate(w, r, false) {
+		return
+	}
+	writeJSON(w, 200, PlatformInfo())
 }
 
 func (s *Server) handleScheduler(w http.ResponseWriter, r *http.Request) {

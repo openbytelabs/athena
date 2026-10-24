@@ -2,10 +2,12 @@ package main
 
 import (
 	"archive/tar"
+	"archive/zip"
 	"bytes"
 	"compress/gzip"
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -26,10 +28,13 @@ import (
 	"sync"
 	"time"
 
+	linuxcompat "athena/backend/linux"
+	wincompat "athena/backend/windows"
 	"github.com/gorilla/websocket"
 	"github.com/robfig/cron/v3"
 	"github.com/shirou/gopsutil/v3/cpu"
 	"github.com/shirou/gopsutil/v3/disk"
+	"github.com/shirou/gopsutil/v3/host"
 	"github.com/shirou/gopsutil/v3/mem"
 )
 
@@ -84,9 +89,56 @@ var urlAliases = map[string]string{
 	"figma.com":              "https://www.figma.com",
 	"notion":                 "https://www.notion.so",
 	"notion.so":              "https://www.notion.so",
+	"amazon":                 "https://www.amazon.com.tr",
+	"amazon.com":             "https://www.amazon.com",
+	"amazon.com.tr":          "https://www.amazon.com.tr",
+	"trendyol":               "https://www.trendyol.com",
+	"trendyol.com":           "https://www.trendyol.com",
+	"hepsiburada":            "https://www.hepsiburada.com",
+	"hepsiburada.com":        "https://www.hepsiburada.com",
+	"sahibinden":             "https://www.sahibinden.com",
+	"sahibinden.com":         "https://www.sahibinden.com",
+	"eksisozluk":             "https://eksisozluk.com",
+	"eksisozluk.com":         "https://eksisozluk.com",
+	"yandex":                 "https://yandex.com.tr",
+	"yandex.com.tr":          "https://yandex.com.tr",
+	"bing":                   "https://www.bing.com",
+	"bing.com":               "https://www.bing.com",
+	"duckduckgo":             "https://duckduckgo.com",
+	"duckduckgo.com":         "https://duckduckgo.com",
 }
 
 var openIntentRe = regexp.MustCompile(`(?i)(?:^|[^a-zçğıöşü0-9])(aç|git|gir|başlat|baslat|open|launch|start)(?:[^a-zçğıöşü0-9]|$)`)
+
+var knownTLDs = map[string]bool{
+	"com": true, "net": true, "org": true, "io": true, "co": true, "app": true,
+	"dev": true, "edu": true, "gov": true, "tv": true, "me": true, "xyz": true,
+	"site": true, "online": true, "shop": true, "blog": true, "ai": true,
+	"tr": true, "de": true, "fr": true, "uk": true, "us": true, "jp": true,
+}
+
+func hostHasKnownTLD(host string) bool {
+	host = strings.ToLower(strings.TrimSuffix(host, "."))
+	parts := strings.Split(host, ".")
+	if len(parts) < 2 {
+		return false
+	}
+	if knownTLDs[parts[len(parts)-1]] {
+		return true
+	}
+	if len(parts) >= 3 && parts[len(parts)-1] == "tr" && knownTLDs[parts[len(parts)-2]] {
+		return true
+	}
+	return false
+}
+
+func hostOf(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return ""
+	}
+	return u.Hostname()
+}
 
 func DetectOpenIntent(userMsg string) (string, string, bool) {
 	lower := strings.ToLower(userMsg)
@@ -103,6 +155,17 @@ func DetectOpenIntent(userMsg string) (string, string, bool) {
 		}
 	}
 	if best == "" {
+		for _, tok := range strings.Fields(lower) {
+			t := strings.Trim(tok, " \"'“”‘’()[]{}.,;:!?…")
+			if !strings.Contains(t, ".") || strings.Contains(t, "@") {
+				continue
+			}
+			target, ok := validateURL(canonicalURL(t))
+			if !ok || !hostHasKnownTLD(hostOf(target)) {
+				continue
+			}
+			return target, t, true
+		}
 		return "", "", false
 	}
 	return urlAliases[best], best, true
@@ -300,12 +363,15 @@ func batteryShell() (struct {
 		pct      float64
 		charging bool
 	}
-	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" && runtime.GOOS != "windows" {
 		return out, fmt.Errorf("battery unsupported on %s", runtime.GOOS)
+	}
+	if runtime.GOOS == "windows" {
+		return batteryWindows()
 	}
 	cmd := exec.Command("pmset", "-g", "batt")
 	if runtime.GOOS == "linux" {
-		cmd = exec.Command("sh", "-c", "upower -i $(upower -e | grep BAT) 2>/dev/null || acpi -b 2>/dev/null || true")
+		cmd = linuxcompat.BatteryCmd()
 	}
 	b, err := cmd.Output()
 	if err != nil {
@@ -323,6 +389,58 @@ func batteryShell() (struct {
 	pct, _ := strconv.Atoi(str[num:end])
 	out.pct = float64(pct)
 	out.charging = strings.Contains(strings.ToLower(str), "charging") && !strings.Contains(strings.ToLower(str), "discharging")
+	return out, nil
+}
+
+var batteryCache struct {
+	sync.Mutex
+	valid    bool
+	at       time.Time
+	pct      float64
+	charging bool
+}
+
+func batteryWindows() (struct {
+	pct      float64
+	charging bool
+}, error) {
+	var out struct {
+		pct      float64
+		charging bool
+	}
+	batteryCache.Lock()
+	defer batteryCache.Unlock()
+	if batteryCache.valid && time.Since(batteryCache.at) < time.Minute {
+		out.pct = batteryCache.pct
+		out.charging = batteryCache.charging
+		return out, nil
+	}
+	b, err := wincompat.BatteryCmd().Output()
+	if err != nil {
+		return out, err
+	}
+	str := strings.TrimSpace(string(b))
+	if str == "" || strings.Contains(str, "nobattery") {
+		return out, fmt.Errorf("no battery")
+	}
+	for _, part := range strings.Split(str, ";") {
+		kv := strings.SplitN(strings.TrimSpace(part), "=", 2)
+		if len(kv) != 2 {
+			continue
+		}
+		switch strings.TrimSpace(kv[0]) {
+		case "pct":
+			if n, err := strconv.Atoi(strings.TrimSpace(kv[1])); err == nil {
+				out.pct = float64(n)
+			}
+		case "charging":
+			out.charging = strings.EqualFold(strings.TrimSpace(kv[1]), "true")
+		}
+	}
+	batteryCache.pct = out.pct
+	batteryCache.charging = out.charging
+	batteryCache.at = time.Now()
+	batteryCache.valid = true
 	return out, nil
 }
 
@@ -517,11 +635,6 @@ func resolveSayVoice(preferred string) string {
 			return v.name
 		}
 	}
-	for _, v := range listSayVoices() {
-		if strings.HasPrefix(strings.ToLower(v.locale), "tr") {
-			return v.name
-		}
-	}
 	return ""
 }
 
@@ -639,19 +752,11 @@ func SynthesizeSpeech(ctx context.Context, log *slog.Logger, voice, text string)
 	_ = f.Close()
 	defer os.Remove(path)
 	v := resolveSayVoice(voice)
-	if v != "" {
-		log.Info("tts voice", "voice", v)
-	} else {
-		log.Warn("tts voice not available, using system voice", "requested", voice)
+	if v == "" {
+		return nil, "", fmt.Errorf("no turkish system voice found")
 	}
-	if v != "" {
-		b, err := sayToFile(ctx, v, path, text)
-		if err == nil {
-			return b, "audio/wav", nil
-		}
-		log.Warn("tts voice failed, using system voice", "voice", v, "err", err)
-	}
-	b, err := sayToFile(ctx, "", path, text)
+	log.Info("tts voice", "voice", v)
+	b, err := sayToFile(ctx, v, path, text)
 	if err != nil {
 		return nil, "", err
 	}
@@ -750,28 +855,29 @@ func SendSlackMessage(ctx context.Context, token, channel, text string) error {
 }
 
 type ScheduledTask struct {
-	ID     string `json:"id"`
-	Cron   string `json:"cron"`
-	Prompt string `json:"prompt"`
-	Name   string `json:"name"`
+	ID      string `json:"id"`
+	Cron    string `json:"cron"`
+	Prompt  string `json:"prompt"`
+	Name    string `json:"name"`
+	Channel string `json:"channel,omitempty"`
 }
 
 type Scheduler struct {
 	mu     sync.Mutex
+	db     *sql.DB
 	tasks  map[string]cron.EntryID
 	detail map[string]ScheduledTask
 	cron   *cron.Cron
-	run    func(ctx context.Context, prompt string) (string, error)
-	path   string
+	run    func(ctx context.Context, task ScheduledTask) (string, error)
 }
 
-func NewScheduler(path string, run func(ctx context.Context, prompt string) (string, error)) *Scheduler {
+func NewScheduler(db *sql.DB, run func(ctx context.Context, task ScheduledTask) (string, error)) *Scheduler {
 	s := &Scheduler{
+		db:     db,
 		cron:   cron.New(),
 		tasks:  make(map[string]cron.EntryID),
 		detail: make(map[string]ScheduledTask),
 		run:    run,
-		path:   path,
 	}
 	s.load()
 	s.cron.Start()
@@ -782,6 +888,9 @@ func (s *Scheduler) Add(t ScheduledTask) (string, error) {
 	t.Cron = strings.TrimSpace(truncateRunes(t.Cron, 64))
 	t.Prompt = strings.TrimSpace(truncateRunes(t.Prompt, 2000))
 	t.Name = truncateRunes(strings.TrimSpace(t.Name), 100)
+	if strings.TrimSpace(t.Channel) != "" {
+		t.Channel = normalizeChannel(t.Channel)
+	}
 	if t.Cron == "" || t.Prompt == "" {
 		return "", fmt.Errorf("cron and prompt required")
 	}
@@ -797,7 +906,7 @@ func (s *Scheduler) Add(t ScheduledTask) (string, error) {
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 			defer cancel()
-			_, _ = s.run(ctx, t.Prompt)
+			_, _ = s.run(ctx, t)
 		}()
 	})
 	if err != nil {
@@ -838,24 +947,35 @@ func (s *Scheduler) Cancel(id string) bool {
 
 func (s *Scheduler) persist() {
 	s.mu.Lock()
-	list := make([]ScheduledTask, 0, len(s.detail))
+	tasks := make([]ScheduledTask, 0, len(s.detail))
 	for _, t := range s.detail {
-		list = append(list, t)
+		tasks = append(tasks, t)
 	}
 	s.mu.Unlock()
-	b, _ := json.MarshalIndent(list, "", "  ")
-	_ = os.MkdirAll("data", 0755)
-	_ = os.WriteFile(s.path, b, 0600)
+	if _, err := s.db.Exec(`DELETE FROM tasks`); err != nil {
+		return
+	}
+	for _, t := range tasks {
+		_, _ = s.db.Exec(`INSERT INTO tasks (id, cron, prompt, name, channel) VALUES (?, ?, ?, ?, ?)`, t.ID, t.Cron, t.Prompt, t.Name, t.Channel)
+	}
 }
 
 func (s *Scheduler) load() {
-	b, err := os.ReadFile(s.path)
+	rows, err := s.db.Query(`SELECT id, cron, prompt, name, channel FROM tasks`)
 	if err != nil {
 		return
 	}
+	defer rows.Close()
 	var list []ScheduledTask
-	if err := json.Unmarshal(b, &list); err != nil {
-		return
+	for rows.Next() {
+		var t ScheduledTask
+		if err := rows.Scan(&t.ID, &t.Cron, &t.Prompt, &t.Name, &t.Channel); err != nil {
+			continue
+		}
+		list = append(list, t)
+	}
+	if len(list) == 0 {
+		list = s.importLegacy()
 	}
 	for _, t := range list {
 		t := t
@@ -869,7 +989,7 @@ func (s *Scheduler) load() {
 			go func() {
 				ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 				defer cancel()
-				_, _ = s.run(ctx, t.Prompt)
+				_, _ = s.run(ctx, t)
 			}()
 		})
 		if err != nil {
@@ -878,6 +998,40 @@ func (s *Scheduler) load() {
 		s.tasks[t.ID] = entry
 		s.detail[t.ID] = t
 	}
+}
+
+func (s *Scheduler) importLegacy() []ScheduledTask {
+	var list []ScheduledTask
+	names := []string{"data/cron.json", "cron.json"}
+	if exe, err := os.Executable(); err == nil {
+		names = append(names, filepath.Join(filepath.Dir(exe), "data", "cron.json"))
+	}
+	for _, name := range names {
+		b, err := os.ReadFile(name)
+		if err != nil {
+			continue
+		}
+		if err := json.Unmarshal(b, &list); err != nil {
+			list = nil
+			continue
+		}
+		break
+	}
+	s.mu.Lock()
+	for _, t := range list {
+		if t.ID != "" {
+			s.detail[t.ID] = t
+		}
+	}
+	s.mu.Unlock()
+	s.persist()
+	out := make([]ScheduledTask, 0, len(list))
+	s.mu.Lock()
+	for _, t := range s.detail {
+		out = append(out, t)
+	}
+	s.mu.Unlock()
+	return out
 }
 
 type Approval struct {
@@ -1110,6 +1264,28 @@ var appAliases = map[string]string{
 	"ayarlar":     "System Settings",
 }
 
+var appAliasesWindows = map[string]string{
+	"terminal": "Windows Terminal", "cmd": "Command Prompt", "komut": "Command Prompt",
+	"powershell": "Windows PowerShell", "notepad": "Notepad", "notdefteri": "Notepad",
+	"hesap": "Calculator", "calculator": "Calculator", "hesapmakinesi": "Calculator",
+	"takvim": "Calendar", "calendar": "Calendar", "mail": "Mail", "posta": "Mail",
+	"notlar": "Notepad", "ayarlar": "Settings", "sistem": "Settings", "settings": "Settings",
+	"fotograflar": "Photos", "photos": "Photos", "muzik": "Media Player", "music": "Media Player",
+	"magaza": "Microsoft Store", "store": "Microsoft Store",
+	"edge": "Microsoft Edge", "chrome": "Google Chrome", "firefox": "Firefox",
+	"vscode": "Visual Studio Code", "code": "Visual Studio Code",
+	"word": "Word", "excel": "Excel",
+}
+
+var appAliasesLinux = map[string]string{
+	"terminal": "Terminal", "ucbirim": "Terminal", "firefox": "Firefox", "chrome": "Chrome",
+	"hesap": "Calculator", "calculator": "Calculator", "hesapmakinesi": "Calculator",
+	"takvim": "Calendar", "calendar": "Calendar", "mail": "Thunderbird", "posta": "Thunderbird",
+	"notlar": "Text Editor", "ayarlar": "Settings", "sistem": "Settings",
+	"dosyalar": "Files", "dosya": "Files", "fotograflar": "Photos",
+	"vscode": "Visual Studio Code", "code": "Visual Studio Code",
+}
+
 func normApp(s string) string {
 	var b strings.Builder
 	for _, c := range strings.ToLower(s) {
@@ -1123,13 +1299,39 @@ func normApp(s string) string {
 func resolveAppName(input string) (string, bool) {
 	key := strings.ToLower(strings.TrimSpace(input))
 	if v, ok := appAliases[key]; ok {
-		return v, true
+		if runtime.GOOS == "darwin" {
+			return v, true
+		}
+	}
+	switch runtime.GOOS {
+	case "windows":
+		if v, ok := appAliasesWindows[key]; ok {
+			if resolved, found := wincompat.FindApp(v); found {
+				return resolved, true
+			}
+			return v, true
+		}
+		return wincompat.FindApp(input)
+	case "linux":
+		if v, ok := appAliasesLinux[key]; ok {
+			if app, found := linuxcompat.FindAppExec(v); found {
+				return app.Name, true
+			}
+			return v, true
+		}
+		if app, ok := linuxcompat.FindAppExec(input); ok {
+			return app.Name, true
+		}
+		return "", false
 	}
 	want := normApp(input)
 	if want == "" {
 		return "", false
 	}
 	dirs := []string{"/Applications"}
+	if runtime.GOOS == "darwin" {
+		dirs = append(dirs, "/System/Applications", "/System/Applications/Utilities")
+	}
 	if h, err := os.UserHomeDir(); err == nil && h != "" {
 		dirs = append(dirs, filepath.Join(h, "Applications"))
 	}
@@ -1171,9 +1373,6 @@ func resolveAppName(input string) (string, bool) {
 }
 
 func OpenApp(ctx context.Context, name string) (string, error) {
-	if runtime.GOOS != "darwin" {
-		return "", fmt.Errorf("open_app unsupported on %s", runtime.GOOS)
-	}
 	input := strings.TrimSpace(name)
 	if input == "" || len(input) > 64 {
 		return "", fmt.Errorf("invalid app name")
@@ -1182,6 +1381,12 @@ func OpenApp(ctx context.Context, name string) (string, error) {
 		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == ' ' || c == '_' || c == '-' || c == '.') {
 			return "", fmt.Errorf("invalid app name")
 		}
+	}
+	switch runtime.GOOS {
+	case "windows":
+		return openAppWindows(ctx, input)
+	case "linux":
+		return openAppLinux(ctx, input)
 	}
 	resolved, ok := resolveAppName(input)
 	if !ok {
@@ -1195,6 +1400,48 @@ func OpenApp(ctx context.Context, name string) (string, error) {
 		return "", err
 	}
 	return resolved, nil
+}
+
+func openAppWindows(ctx context.Context, input string) (string, error) {
+	if resolved, ok := wincompat.FindApp(input); ok {
+		cmd := wincompat.StartCmd(resolved)
+		if err := cmd.Start(); err != nil {
+			return "", err
+		}
+		if err := cmd.Process.Release(); err != nil {
+			return "", err
+		}
+		return resolved, nil
+	}
+	return "", fmt.Errorf("application not found: %s", truncateRunes(input, 40))
+}
+
+func openAppLinux(ctx context.Context, input string) (string, error) {
+	if app, ok := linuxcompat.FindAppExec(input); ok {
+		prog := linuxcompat.CleanExec(app.Exec)
+		if prog == "" {
+			return "", fmt.Errorf("application not runnable: %s", truncateRunes(input, 40))
+		}
+		cmd := exec.CommandContext(ctx, "sh", "-c", prog+" >/dev/null 2>&1 &")
+		if err := cmd.Start(); err != nil {
+			return "", err
+		}
+		if err := cmd.Process.Release(); err != nil {
+			return "", err
+		}
+		return app.Name, nil
+	}
+	if _, err := exec.LookPath(strings.ToLower(input)); err == nil {
+		cmd := exec.Command(strings.ToLower(input))
+		if err := cmd.Start(); err != nil {
+			return "", err
+		}
+		if err := cmd.Process.Release(); err != nil {
+			return "", err
+		}
+		return input, nil
+	}
+	return "", fmt.Errorf("application not found: %s", truncateRunes(input, 40))
 }
 
 func RunCommand(ctx context.Context, cmdStr string) (string, error) {
@@ -1212,7 +1459,7 @@ func RunCommand(ctx context.Context, cmdStr string) (string, error) {
 	}
 	cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(cctx, "sh", "-c", cmdStr)
+	cmd := ShellExec(cctx, cmdStr)
 	var env []string
 	for _, kv := range os.Environ() {
 		k := kv
@@ -1251,23 +1498,52 @@ func TurkishTimeNow() string {
 }
 
 func ListApps() ([]string, error) {
-	if runtime.GOOS != "darwin" {
-		return nil, fmt.Errorf("list_apps unsupported on %s", runtime.GOOS)
+	switch runtime.GOOS {
+	case "windows":
+		return wincompat.ListApps(), nil
+	case "linux":
+		apps := linuxcompat.ListApps()
+		out := make([]string, 0, len(apps))
+		for _, a := range apps {
+			out = append(out, a.Name)
+			if len(out) >= 200 {
+				break
+			}
+		}
+		return out, nil
 	}
-	entries, err := os.ReadDir("/Applications")
-	if err != nil {
-		return nil, err
+	dirs := []string{"/Applications", "/System/Applications", "/System/Applications/Utilities"}
+	if h, err := os.UserHomeDir(); err == nil && h != "" {
+		dirs = append(dirs, filepath.Join(h, "Applications"))
 	}
+	seen := make(map[string]bool)
 	var out []string
-	for _, e := range entries {
-		name := e.Name()
-		if !strings.HasSuffix(name, ".app") {
+	var lastErr error
+	for _, dir := range dirs {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			lastErr = err
 			continue
 		}
-		out = append(out, strings.TrimSuffix(name, ".app"))
-		if len(out) >= 200 {
-			break
+		for _, e := range entries {
+			name := e.Name()
+			if !strings.HasSuffix(name, ".app") {
+				continue
+			}
+			plain := strings.TrimSuffix(name, ".app")
+			if seen[plain] {
+				continue
+			}
+			seen[plain] = true
+			out = append(out, plain)
 		}
+	}
+	if len(out) == 0 && lastErr != nil {
+		return nil, lastErr
+	}
+	sort.Strings(out)
+	if len(out) > 300 {
+		out = out[:300]
 	}
 	return out, nil
 }
@@ -1415,6 +1691,252 @@ func WriteFileContent(path, content string) (string, error) {
 	return fmt.Sprintf("wrote %d bytes to %s", len(content), full), nil
 }
 
+func AppendFileContent(path, content string) (string, error) {
+	full, err := resolveSandbox(path)
+	if err != nil {
+		return "", err
+	}
+	if strings.HasSuffix(full, string(os.PathSeparator)) {
+		return "", fmt.Errorf("not a file")
+	}
+	content = truncateRunes(content, 100000)
+	f, err := os.OpenFile(full, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	n, err := f.WriteString(content)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("appended %d bytes to %s", n, full), nil
+}
+
+func CopyFileContent(src, dst string) (string, error) {
+	fullSrc, err := resolveSandbox(src)
+	if err != nil {
+		return "", err
+	}
+	fullDst, err := resolveSandbox(dst)
+	if err != nil {
+		return "", err
+	}
+	st, err := os.Stat(fullSrc)
+	if err != nil || st.IsDir() {
+		return "", fmt.Errorf("source not a file")
+	}
+	if st.Size() > 10<<20 {
+		return "", fmt.Errorf("file too large")
+	}
+	b, err := os.ReadFile(fullSrc)
+	if err != nil {
+		return "", err
+	}
+	if err := os.WriteFile(fullDst, b, 0644); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("copied %d bytes to %s", len(b), fullDst), nil
+}
+
+func MoveFileContent(src, dst string) (string, error) {
+	fullSrc, err := resolveSandbox(src)
+	if err != nil {
+		return "", err
+	}
+	fullDst, err := resolveSandbox(dst)
+	if err != nil {
+		return "", err
+	}
+	if fullSrc == fullDst {
+		return "", fmt.Errorf("same path")
+	}
+	if err := os.Rename(fullSrc, fullDst); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("moved to %s", fullDst), nil
+}
+
+func DeleteFileContent(path string) (string, error) {
+	full, err := resolveSandbox(path)
+	if err != nil {
+		return "", err
+	}
+	st, err := os.Stat(full)
+	if err != nil {
+		return "", err
+	}
+	if st.IsDir() {
+		return "", fmt.Errorf("not a file, use run_command for directories")
+	}
+	if err := os.Remove(full); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("deleted %s", full), nil
+}
+
+func FileInfoOf(path string) (string, error) {
+	full, err := resolveSandbox(path)
+	if err != nil {
+		return "", err
+	}
+	st, err := os.Stat(full)
+	if err != nil {
+		return "", err
+	}
+	kind := "file"
+	if st.IsDir() {
+		kind = "dir"
+	}
+	return fmt.Sprintf("%s (%s, %d bytes, modified %s)", full, kind, st.Size(), st.ModTime().Format("2006-01-02 15:04")), nil
+}
+
+func DNSLookup(hostname string) (string, error) {
+	hostname = strings.TrimSpace(hostname)
+	if hostname == "" || len(hostname) > 253 {
+		return "", fmt.Errorf("invalid host")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	addrs, err := net.DefaultResolver.LookupHost(ctx, hostname)
+	if err != nil {
+		return "", err
+	}
+	if len(addrs) == 0 {
+		return "no records", nil
+	}
+	if len(addrs) > 10 {
+		addrs = addrs[:10]
+	}
+	return strings.Join(addrs, "\n"), nil
+}
+
+func CheckWebsite(rawURL string) (string, error) {
+	target, ok := validateURL(canonicalURL(rawURL))
+	if !ok {
+		return "", fmt.Errorf("invalid url")
+	}
+	client := &http.Client{Timeout: 15 * time.Second}
+	start := time.Now()
+	resp, err := client.Get(target)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	n, _ := io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+	return fmt.Sprintf("status %d in %dms (%d bytes)", resp.StatusCode, time.Since(start).Milliseconds(), n), nil
+}
+
+func SystemUptime() (string, error) {
+	secs, err := host.Uptime()
+	if err != nil {
+		return "", err
+	}
+	d := secs / 86400
+	h := (secs % 86400) / 3600
+	m := (secs % 3600) / 60
+	if d > 0 {
+		return fmt.Sprintf("%d gün %d saat %d dakika", d, h, m), nil
+	}
+	if h > 0 {
+		return fmt.Sprintf("%d saat %d dakika", h, m), nil
+	}
+	return fmt.Sprintf("%d dakika", m), nil
+}
+
+func TakeScreenshot(ctx context.Context) (string, error) {
+	path := filepath.Join(os.TempDir(), fmt.Sprintf("athena-shot-%d.png", time.Now().Unix()))
+	var cmd *exec.Cmd
+	if runtime.GOOS == "darwin" {
+		cmd = exec.CommandContext(ctx, "screencapture", "-x", path)
+	} else if runtime.GOOS == "linux" {
+		c := linuxcompat.ScreenshotCmd(path)
+		cmd = exec.CommandContext(ctx, c.Path, c.Args[1:]...)
+	} else if runtime.GOOS == "windows" {
+		cmd = exec.CommandContext(ctx, wincompat.PowerShell(), "-NoProfile", "-Command", wincompat.ScreenshotScript(path))
+		wincompat.HideWindow(cmd)
+	} else {
+		return "", fmt.Errorf("screenshot unsupported on %s", runtime.GOOS)
+	}
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return "", fmt.Errorf("screenshot: %s: %w", strings.TrimSpace(string(out)), err)
+	}
+	return path, nil
+}
+
+func SetDarkMode(ctx context.Context, mode string) (string, error) {
+	which := ""
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "dark", "koyu":
+		which = "dark"
+	case "light", "açık", "acik":
+		which = "light"
+	default:
+		return "", fmt.Errorf("mode must be dark or light")
+	}
+	switch runtime.GOOS {
+	case "windows":
+		if err := wincompat.DarkModeCmd(which).Run(); err != nil {
+			return "", err
+		}
+		return "appearance set to " + mode, nil
+	case "linux":
+		if err := linuxcompat.DarkModeCmd(which).Run(); err != nil {
+			return "", err
+		}
+		return "appearance set to " + mode, nil
+	}
+	val := "true"
+	if which == "light" {
+		val = "false"
+	}
+	out, err := exec.CommandContext(ctx, "osascript", "-e", `tell application "System Events" to tell appearance preferences to set dark mode to `+val).CombinedOutput()
+	if err != nil {
+		return "", fmt.Errorf("dark mode: %s: %w", strings.TrimSpace(string(out)), err)
+	}
+	return "appearance set to " + mode, nil
+}
+
+func KillProcess(ctx context.Context, pid int) (string, error) {
+	if pid <= 1 {
+		return "", fmt.Errorf("invalid pid")
+	}
+	var cmd *exec.Cmd
+	if runtime.GOOS == "windows" {
+		cmd = exec.CommandContext(ctx, "taskkill", "/PID", strconv.Itoa(pid), "/F")
+		wincompat.HideWindow(cmd)
+	} else {
+		cmd = exec.CommandContext(ctx, "kill", "-9", strconv.Itoa(pid))
+	}
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return "", fmt.Errorf("kill: %s: %w", strings.TrimSpace(string(out)), err)
+	}
+	return fmt.Sprintf("killed %d", pid), nil
+}
+
+func FrontmostApp(ctx context.Context) (string, error) {
+	var out []byte
+	var err error
+	switch runtime.GOOS {
+	case "windows":
+		cmd := exec.CommandContext(ctx, wincompat.PowerShell(), "-NoProfile", "-Command", wincompat.FrontmostScript())
+		wincompat.HideWindow(cmd)
+		out, err = cmd.CombinedOutput()
+	case "linux":
+		c := linuxcompat.FrontmostCmd()
+		out, err = exec.CommandContext(ctx, c.Path, c.Args[1:]...).CombinedOutput()
+	default:
+		out, err = exec.CommandContext(ctx, "osascript", "-e", `tell application "System Events" to get name of first application process whose frontmost is true`).CombinedOutput()
+	}
+	if err != nil {
+		return "", fmt.Errorf("frontmost: %s: %w", strings.TrimSpace(string(out)), err)
+	}
+	name := strings.TrimSpace(string(out))
+	if name == "" {
+		return "", fmt.Errorf("unknown app")
+	}
+	return name, nil
+}
+
 func SearchFiles(dir, pattern string) (string, error) {
 	root, err := resolveSandbox(dir)
 	if err != nil {
@@ -1471,7 +1993,9 @@ func OpenFilePath(ctx context.Context, path string) (string, error) {
 	case "darwin":
 		cmd = exec.Command("open", full)
 	case "linux":
-		cmd = exec.Command("xdg-open", full)
+		cmd = linuxcompat.OpenCmd(full)
+	case "windows":
+		cmd = wincompat.StartCmd(full)
 	default:
 		return "", fmt.Errorf("unsupported os %s", runtime.GOOS)
 	}
@@ -1485,10 +2009,16 @@ func OpenFilePath(ctx context.Context, path string) (string, error) {
 }
 
 func GetClipboard() (string, error) {
-	if runtime.GOOS != "darwin" {
-		return "", fmt.Errorf("clipboard unsupported on %s", runtime.GOOS)
+	var b []byte
+	var err error
+	switch runtime.GOOS {
+	case "windows":
+		b, err = wincompat.ClipboardReadCmd().Output()
+	case "linux":
+		b, err = linuxcompat.ClipboardReadCmd().Output()
+	default:
+		b, err = exec.Command("pbpaste").Output()
 	}
-	b, err := exec.Command("pbpaste").Output()
 	if err != nil {
 		return "", err
 	}
@@ -1500,14 +2030,21 @@ func GetClipboard() (string, error) {
 }
 
 func SetClipboard(ctx context.Context, text string) (string, error) {
-	if runtime.GOOS != "darwin" {
-		return "", fmt.Errorf("clipboard unsupported on %s", runtime.GOOS)
-	}
 	text = strings.TrimSpace(truncateRunes(text, 10000))
 	if text == "" {
 		return "", fmt.Errorf("text required")
 	}
-	cmd := exec.CommandContext(ctx, "pbcopy")
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "windows":
+		cmd = exec.CommandContext(ctx, wincompat.PowerShell(), "-NoProfile", "-Command", "$i=[Console]::In.ReadToEnd(); Set-Clipboard -Value $i")
+		wincompat.HideWindow(cmd)
+	case "linux":
+		c := linuxcompat.ClipboardWriteCmd()
+		cmd = exec.CommandContext(ctx, c.Path, c.Args[1:]...)
+	default:
+		cmd = exec.CommandContext(ctx, "pbcopy")
+	}
 	cmd.Stdin = strings.NewReader(text)
 	if err := cmd.Run(); err != nil {
 		return "", err
@@ -1533,7 +2070,17 @@ func SendNotification(ctx context.Context, title, body string) (string, error) {
 		return "notified", nil
 	}
 	if runtime.GOOS == "linux" {
-		if err := exec.CommandContext(ctx, "notify-send", title, body).Run(); err != nil {
+		if err := linuxcompat.NotifyCmd(title, body).Run(); err != nil {
+			return "", err
+		}
+		return "notified", nil
+	}
+	if runtime.GOOS == "windows" {
+		cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(cctx, wincompat.PowerShell(), "-NoProfile", "-Command", wincompat.NotifyScript(title, body))
+		wincompat.HideWindow(cmd)
+		if err := cmd.Run(); err != nil {
 			return "", err
 		}
 		return "notified", nil
@@ -1542,8 +2089,19 @@ func SendNotification(ctx context.Context, title, body string) (string, error) {
 }
 
 func GetVolume() (string, error) {
-	if runtime.GOOS != "darwin" {
-		return "", fmt.Errorf("volume unsupported on %s", runtime.GOOS)
+	switch runtime.GOOS {
+	case "windows":
+		b, err := wincompat.VolumeGetCmd().Output()
+		if err != nil {
+			return "", err
+		}
+		return "volume " + strings.TrimSpace(string(b)), nil
+	case "linux":
+		b, err := linuxcompat.VolumeGetCmd().Output()
+		if err != nil {
+			return "", err
+		}
+		return "volume " + strings.TrimSpace(string(b)), nil
 	}
 	b, err := exec.Command("osascript", "-e", "output volume of (get volume settings)").Output()
 	if err != nil {
@@ -1553,11 +2111,23 @@ func GetVolume() (string, error) {
 }
 
 func SetVolume(ctx context.Context, level int) (string, error) {
-	if runtime.GOOS != "darwin" {
-		return "", fmt.Errorf("volume unsupported on %s", runtime.GOOS)
-	}
 	if level < 0 || level > 100 {
 		return "", fmt.Errorf("level must be 0-100")
+	}
+	switch runtime.GOOS {
+	case "windows":
+		cmd := exec.CommandContext(ctx, wincompat.PowerShell(), "-NoProfile", "-Command", wincompat.VolumeSetScript(level))
+		wincompat.HideWindow(cmd)
+		if err := cmd.Run(); err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("volume %d", level), nil
+	case "linux":
+		c := linuxcompat.VolumeSetCmd(level)
+		if err := exec.CommandContext(ctx, c.Path, c.Args[1:]...).Run(); err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("volume %d", level), nil
 	}
 	script := fmt.Sprintf("set volume output volume %d", level)
 	if err := exec.CommandContext(ctx, "osascript", "-e", script).Run(); err != nil {
@@ -1567,8 +2137,17 @@ func SetVolume(ctx context.Context, level int) (string, error) {
 }
 
 func LockScreen(ctx context.Context) (string, error) {
-	if runtime.GOOS != "darwin" {
-		return "", fmt.Errorf("lock unsupported on %s", runtime.GOOS)
+	switch runtime.GOOS {
+	case "windows":
+		if err := wincompat.LockCmd().Run(); err != nil {
+			return "", err
+		}
+		return "locked", nil
+	case "linux":
+		if err := exec.CommandContext(ctx, "sh", "-c", "loginctl lock-session 2>/dev/null || gnome-screensaver-command -l 2>/dev/null || dm-tool lock 2>/dev/null || xdg-screensaver lock 2>/dev/null || true").Run(); err != nil {
+			return "", err
+		}
+		return "locked", nil
 	}
 	if err := exec.CommandContext(ctx, "pmset", "displaysleepnow").Run(); err != nil {
 		return "", err
@@ -1577,6 +2156,9 @@ func LockScreen(ctx context.Context) (string, error) {
 }
 
 func TopProcesses() (string, error) {
+	if runtime.GOOS == "windows" {
+		return topProcessesWindows()
+	}
 	var cmd *exec.Cmd
 	if runtime.GOOS == "darwin" || runtime.GOOS == "linux" {
 		cmd = exec.Command("ps", "-ax", "-o", "pid=,pcpu=,comm=")
@@ -1617,6 +2199,58 @@ func TopProcesses() (string, error) {
 		return "no processes", nil
 	}
 	return out, nil
+}
+
+func topProcessesWindows() (string, error) {
+	b, err := wincompat.ProcessesCmd().Output()
+	if err != nil {
+		return "", err
+	}
+	type proc struct {
+		pid  string
+		cpu  float64
+		name string
+	}
+	var list []proc
+	for _, line := range strings.Split(string(b), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		pid, cpuStr, name := "", "", ""
+		for _, f := range strings.Fields(line) {
+			if strings.HasPrefix(f, "pid=") {
+				pid = strings.TrimPrefix(f, "pid=")
+			} else if strings.HasPrefix(f, "cpu=") {
+				cpuStr = strings.TrimPrefix(f, "cpu=")
+			} else if strings.HasPrefix(f, "name=") {
+				name = strings.TrimPrefix(f, "name=")
+			} else if name != "" {
+				name += " " + f
+			}
+		}
+		if pid == "" || name == "" {
+			continue
+		}
+		cpu, cerr := strconv.ParseFloat(cpuStr, 64)
+		if cerr != nil {
+			continue
+		}
+		list = append(list, proc{pid: pid, cpu: cpu, name: name})
+		if len(list) > 500 {
+			break
+		}
+	}
+	sort.Slice(list, func(i, j int) bool { return list[i].cpu > list[j].cpu })
+	var sb strings.Builder
+	for i := 0; i < len(list) && i < 10; i++ {
+		sb.WriteString(fmt.Sprintf("%s %.0fs %s\n", list[i].pid, list[i].cpu, truncateRunes(list[i].name, 60)))
+	}
+	trimmed := strings.TrimSpace(sb.String())
+	if trimmed == "" {
+		return "no processes", nil
+	}
+	return trimmed, nil
 }
 
 func GetWeather(ctx context.Context, city string) (string, error) {
@@ -1672,6 +2306,57 @@ func GetWeather(ctx context.Context, city string) (string, error) {
 		desc = c.WeatherDesc[0].Value
 	}
 	area := city
+	if len(out.Area) > 0 && len(out.Area[0].AreaName) > 0 {
+		area = out.Area[0].AreaName[0].Value
+	}
+	return fmt.Sprintf("%s: %s, %sC (hissedilen %sC), nem %s%%", area, desc, c.TempC, c.FeelsLikeC, c.Humidity), nil
+}
+
+func GetWeatherCoords(ctx context.Context, lat, lon float64) (string, error) {
+	if lat < -90 || lat > 90 || lon < -180 || lon > 180 {
+		return "", fmt.Errorf("invalid coordinates")
+	}
+	loc := strconv.FormatFloat(lat, 'f', 4, 64) + "," + strconv.FormatFloat(lon, 'f', 4, 64)
+	req, err := http.NewRequestWithContext(ctx, "GET", "https://wttr.in/"+loc+"?format=j1", nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("User-Agent", "athena")
+	resp, err := sharedHTTPClient.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return "", fmt.Errorf("weather %d", resp.StatusCode)
+	}
+	var out struct {
+		Current []struct {
+			TempC       string `json:"temp_C"`
+			FeelsLikeC  string `json:"FeelsLikeC"`
+			Humidity    string `json:"humidity"`
+			WeatherDesc []struct {
+				Value string `json:"value"`
+			} `json:"weatherDesc"`
+		} `json:"current_condition"`
+		Area []struct {
+			AreaName []struct {
+				Value string `json:"value"`
+			} `json:"areaName"`
+		} `json:"nearest_area"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 256<<10)).Decode(&out); err != nil {
+		return "", err
+	}
+	if len(out.Current) == 0 {
+		return "", fmt.Errorf("no weather data")
+	}
+	c := out.Current[0]
+	desc := ""
+	if len(c.WeatherDesc) > 0 {
+		desc = c.WeatherDesc[0].Value
+	}
+	area := loc
 	if len(out.Area) > 0 && len(out.Area[0].AreaName) > 0 {
 		area = out.Area[0].AreaName[0].Value
 	}
@@ -1911,6 +2596,55 @@ func WebSearch(ctx context.Context, apiKey, query string) (string, error) {
 	return strings.TrimSpace(b.String()), nil
 }
 
+var tagStripRe = regexp.MustCompile(`(?s)<script.*?</script>|<style.*?</style>|<[^>]+>`)
+var spaceCollapseRe = regexp.MustCompile(`[ \t\xa0]+`)
+var blankLineRe = regexp.MustCompile(`\n{3,}`)
+
+func FetchURL(ctx context.Context, rawURL string) (string, error) {
+	target, ok := validateURL(canonicalURL(rawURL))
+	if !ok {
+		return "", fmt.Errorf("invalid url")
+	}
+	req, err := http.NewRequestWithContext(ctx, "GET", target, nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("User-Agent", "Athena/1.0")
+	req.Header.Set("Accept", "text/html,text/plain")
+	resp, err := sharedHTTPClient.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return "", fmt.Errorf("fetch %d", resp.StatusCode)
+	}
+	ct := strings.ToLower(resp.Header.Get("Content-Type"))
+	if ct != "" && !strings.Contains(ct, "text") && !strings.Contains(ct, "html") && !strings.Contains(ct, "xml") && !strings.Contains(ct, "json") {
+		return "", fmt.Errorf("unsupported content: %s", truncateRunes(ct, 60))
+	}
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 512<<10))
+	if err != nil {
+		return "", err
+	}
+	text := tagStripRe.ReplaceAllString(string(b), " ")
+	text = strings.ReplaceAll(text, "\r", "\n")
+	lines := strings.Split(text, "\n")
+	kept := make([]string, 0, len(lines))
+	for _, ln := range lines {
+		ln = strings.TrimSpace(spaceCollapseRe.ReplaceAllString(ln, " "))
+		if ln != "" {
+			kept = append(kept, ln)
+		}
+	}
+	text = blankLineRe.ReplaceAllString(strings.Join(kept, "\n"), "\n\n")
+	text = strings.TrimSpace(truncateRunes(text, 6000))
+	if text == "" {
+		return "empty page", nil
+	}
+	return text, nil
+}
+
 var appCacheMu sync.Mutex
 var appCacheNames []string
 var appCacheAt time.Time
@@ -1921,10 +2655,26 @@ func cachedAppNames() []string {
 	if appCacheNames != nil && time.Since(appCacheAt) < 5*time.Minute {
 		return appCacheNames
 	}
-	dirs := []string{"/Applications"}
+	switch runtime.GOOS {
+	case "windows":
+		appCacheNames = wincompat.ListApps()
+		appCacheAt = time.Now()
+		return appCacheNames
+	case "linux":
+		apps := linuxcompat.ListApps()
+		names := make([]string, 0, len(apps))
+		for _, a := range apps {
+			names = append(names, a.Name)
+		}
+		appCacheNames = names
+		appCacheAt = time.Now()
+		return appCacheNames
+	}
+	dirs := []string{"/Applications", "/System/Applications", "/System/Applications/Utilities"}
 	if h, err := os.UserHomeDir(); err == nil && h != "" {
 		dirs = append(dirs, filepath.Join(h, "Applications"))
 	}
+	seen := make(map[string]bool)
 	var names []string
 	for _, dir := range dirs {
 		entries, err := os.ReadDir(dir)
@@ -1932,9 +2682,15 @@ func cachedAppNames() []string {
 			continue
 		}
 		for _, e := range entries {
-			if strings.HasSuffix(e.Name(), ".app") {
-				names = append(names, strings.TrimSuffix(e.Name(), ".app"))
+			if !strings.HasSuffix(e.Name(), ".app") {
+				continue
 			}
+			plain := strings.TrimSuffix(e.Name(), ".app")
+			if seen[plain] {
+				continue
+			}
+			seen[plain] = true
+			names = append(names, plain)
 		}
 		if len(names) >= 500 {
 			break
@@ -1998,6 +2754,8 @@ func piperAssetName() (string, bool) {
 		return "piper_linux_x86_64.tar.gz", true
 	case "linux/arm64":
 		return "piper_linux_aarch64.tar.gz", true
+	case "windows/amd64", "windows/arm64":
+		return "piper_windows_amd64.zip", true
 	}
 	return "", false
 }
@@ -2111,12 +2869,68 @@ func extractTarGz(src, dir string) (string, error) {
 	return found, nil
 }
 
+func extractZip(src, dir string) (string, error) {
+	r, err := zip.OpenReader(src)
+	if err != nil {
+		return "", err
+	}
+	defer r.Close()
+	found := ""
+	var total int64
+	for _, f := range r.File {
+		name := filepath.Clean(f.Name)
+		if filepath.IsAbs(name) || name == "." || strings.HasPrefix(name, "..") {
+			return "", fmt.Errorf("unsafe archive entry")
+		}
+		target := filepath.Join(dir, name)
+		if !insideRoot(target, dir) {
+			return "", fmt.Errorf("unsafe archive entry")
+		}
+		if f.FileInfo().IsDir() {
+			if err := os.MkdirAll(target, 0755); err != nil {
+				return "", err
+			}
+			continue
+		}
+		total += int64(f.UncompressedSize64)
+		if total > 300<<20 {
+			return "", fmt.Errorf("archive too large")
+		}
+		if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
+			return "", err
+		}
+		rc, err := f.Open()
+		if err != nil {
+			return "", err
+		}
+		out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+		if err != nil {
+			_ = rc.Close()
+			return "", err
+		}
+		_, err = io.Copy(out, io.LimitReader(rc, 100<<20))
+		_ = rc.Close()
+		_ = out.Close()
+		if err != nil {
+			return "", err
+		}
+		base := filepath.Base(name)
+		if base == "piper" || base == "piper.exe" {
+			found = target
+		}
+	}
+	if found == "" {
+		return "", fmt.Errorf("piper binary not found in archive")
+	}
+	return found, nil
+}
+
 func ensurePiper(ctx context.Context) (string, string, error) {
-	dir := filepath.Join("data", "piper")
+	dir := filepath.Join(dataDir(), "piper")
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return "", "", err
 	}
-	model := filepath.Join(dir, "tr_TR-dfki-medium.onnx")
+	model := filepath.Join(dir, "tr_TR-fahrettin-medium.onnx")
 	modelJSON := model + ".json"
 	bin := filepath.Join(dir, "piper", "piper")
 	if runtime.GOOS == "windows" {
@@ -2144,7 +2958,13 @@ func ensurePiper(ctx context.Context) (string, string, error) {
 		if err := downloadFile(ctx, "https://github.com/rhasspy/piper/releases/download/2023.11.14-2/"+asset, archive, 120<<20); err != nil {
 			return "", "", err
 		}
-		found, err := extractTarGz(archive, dir)
+		var found string
+		var err error
+		if strings.HasSuffix(asset, ".zip") {
+			found, err = extractZip(archive, dir)
+		} else {
+			found, err = extractTarGz(archive, dir)
+		}
 		_ = os.Remove(archive)
 		if err != nil {
 			return "", "", err
@@ -2154,7 +2974,7 @@ func ensurePiper(ctx context.Context) (string, string, error) {
 	if err := os.Chmod(bin, 0755); err != nil {
 		return "", "", err
 	}
-	base := "https://huggingface.co/rhasspy/piper-voices/resolve/main/tr/tr_TR/dfki/medium/tr_TR-dfki-medium"
+	base := "https://huggingface.co/csukuangfj/vits-piper-tr_TR-fahrettin-medium/resolve/main/tr_TR-fahrettin-medium"
 	if st, err := os.Stat(model); err != nil || st.Size() < 1000000 {
 		if err := downloadFile(ctx, base+".onnx", model, 200<<20); err != nil {
 			return "", "", err
@@ -2181,6 +3001,7 @@ func synthesizePiper(ctx context.Context, text string) ([]byte, error) {
 	_ = tmp.Close()
 	defer os.Remove(path)
 	cmd := exec.CommandContext(ctx, bin, "--model", model, "--output_file", path)
+	wincompat.HideWindow(cmd)
 	cmd.Stdin = strings.NewReader(text)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
@@ -2204,7 +3025,9 @@ func synthesizePiper(ctx context.Context, text string) ([]byte, error) {
 	return b, nil
 }
 
-var sherpaBaseURL = "https://huggingface.co/csukuangfj/vits-piper-tr_TR-dfki-medium/resolve/main/"
+var sherpaBaseURL = "https://huggingface.co/csukuangfj/vits-piper-tr_TR-fahrettin-medium/resolve/main/"
+
+var sherpaVoiceName = "fahrettin"
 
 type sherpaAsset struct {
 	name string
@@ -2215,7 +3038,7 @@ type sherpaAsset struct {
 
 func sherpaAssets() []sherpaAsset {
 	return []sherpaAsset{
-		{"tr_TR-dfki-medium.onnx", "model.onnx", 10 << 20, 200 << 20},
+		{"tr_TR-fahrettin-medium.onnx", "model.onnx", 10 << 20, 200 << 20},
 		{"tokens.txt", "tokens.txt", 10, 1 << 20},
 		{"espeak-ng-data/tr_dict", "espeak-ng-data/tr_dict", 100, 5 << 20},
 		{"espeak-ng-data/phondata", "espeak-ng-data/phondata", 100, 5 << 20},
@@ -2228,27 +3051,74 @@ func sherpaAssets() []sherpaAsset {
 }
 
 func ensureSherpaPython(ctx context.Context) error {
-	if err := exec.CommandContext(ctx, "python3", "-c", "import sherpa_onnx").Run(); err == nil {
-		return nil
+	for _, py := range pythonBinaries() {
+		cmd := exec.CommandContext(ctx, py, pythonArgs(py, "-c", "import sherpa_onnx")...)
+		wincompat.HideWindow(cmd)
+		if err := cmd.Run(); err == nil {
+			return nil
+		}
 	}
-	out, err := exec.CommandContext(ctx, "pip3", "install", "--user", "sherpa-onnx", "numpy").CombinedOutput()
-	if err != nil {
-		msg := strings.TrimSpace(string(out))
+	var lastOut []byte
+	var lastErr error
+	for _, pip := range pipBinaries() {
+		args := []string{"install", "--user", "sherpa-onnx", "numpy"}
+		if pip == "py" {
+			args = []string{"-3", "-m", "pip", "install", "--user", "sherpa-onnx", "numpy"}
+		}
+		var out []byte
+		cmd := exec.CommandContext(ctx, pip, args...)
+		wincompat.HideWindow(cmd)
+		out, lastErr = cmd.CombinedOutput()
+		lastOut = out
+		if lastErr == nil {
+			break
+		}
+	}
+	if lastErr != nil {
+		msg := strings.TrimSpace(string(lastOut))
 		if len(msg) > 300 {
 			msg = msg[len(msg)-300:]
 		}
 		if msg == "" {
-			return err
+			return lastErr
 		}
-		return fmt.Errorf("%v: %s", err, msg)
+		return fmt.Errorf("%v: %s", lastErr, msg)
 	}
-	return exec.CommandContext(ctx, "python3", "-c", "import sherpa_onnx").Run()
+	for _, py := range pythonBinaries() {
+		cmd := exec.CommandContext(ctx, py, pythonArgs(py, "-c", "import sherpa_onnx")...)
+		wincompat.HideWindow(cmd)
+		if err := cmd.Run(); err == nil {
+			return nil
+		}
+	}
+	return fmt.Errorf("sherpa_onnx import failed")
+}
+
+func firstPython(ctx context.Context) string {
+	for _, py := range pythonBinaries() {
+		cmd := exec.CommandContext(ctx, py, pythonArgs(py, "-c", "import sherpa_onnx")...)
+		wincompat.HideWindow(cmd)
+		if err := cmd.Run(); err == nil {
+			return py
+		}
+	}
+	return "python3"
 }
 
 func ensureSherpaFiles(ctx context.Context) (string, error) {
-	dir := filepath.Join("data", "sherpa")
+	dir := filepath.Join(dataDir(), "sherpa")
 	if err := os.MkdirAll(filepath.Join(dir, "espeak-ng-data", "lang", "trk"), 0755); err != nil {
 		return "", err
+	}
+	marker := filepath.Join(dir, "voice.txt")
+	if b, err := os.ReadFile(marker); err != nil || strings.TrimSpace(string(b)) != sherpaVoiceName {
+		_ = os.RemoveAll(dir)
+		if err := os.MkdirAll(filepath.Join(dir, "espeak-ng-data", "lang", "trk"), 0755); err != nil {
+			return "", err
+		}
+		if err := os.WriteFile(marker, []byte(sherpaVoiceName+"\n"), 0644); err != nil {
+			return "", err
+		}
 	}
 	for _, a := range sherpaAssets() {
 		dest := filepath.Join(dir, a.file)
@@ -2345,7 +3215,9 @@ func synthesizeSherpa(ctx context.Context, text string) ([]byte, error) {
 	outPath := outTmp.Name()
 	_ = outTmp.Close()
 	defer os.Remove(outPath)
-	cmd := exec.CommandContext(ctx, "python3", scriptPath, dir, inPath, outPath)
+	py := firstPython(ctx)
+	cmd := exec.CommandContext(ctx, py, pythonArgs(py, scriptPath, dir, inPath, outPath)...)
+	wincompat.HideWindow(cmd)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {

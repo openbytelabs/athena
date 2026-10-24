@@ -3,23 +3,66 @@ package main
 import (
 	"context"
 	"errors"
+	"flag"
+	"fmt"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"runtime"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
 )
 
+func pickPort(bind, base string) string {
+	n, err := strconv.Atoi(strings.TrimSpace(base))
+	if err != nil || n < 1 || n > 65535 {
+		n = 7777
+	}
+	for p := n; p < n+20; p++ {
+		ln, err := net.Listen("tcp", net.JoinHostPort(bind, strconv.Itoa(p)))
+		if err != nil {
+			continue
+		}
+		_ = ln.Close()
+		return strconv.Itoa(p)
+	}
+	return strconv.Itoa(n)
+}
+
 func main() {
+	appMode := flag.Bool("app", false, "")
+	portFlag := flag.String("port", "", "")
+	bindFlag := flag.String("bind", "", "")
+	openUI := flag.Bool("open", true, "")
+	flag.Parse()
+	appModeActive = *appMode
 	cfg := LoadConfig()
+	if strings.TrimSpace(*bindFlag) != "" {
+		cfg.Bind = strings.TrimSpace(*bindFlag)
+		cfg.BindLocked = true
+	}
+	if !cfg.BindLocked && *appMode {
+		cfg.Bind = "tailscale"
+	}
+	bindWant := strings.ToLower(strings.TrimSpace(cfg.Bind))
+	wantTailscale := bindWant == "tailscale" || bindWant == "ts"
+	cfg.Bind = ResolveBind(cfg.Bind)
+	if strings.TrimSpace(*portFlag) != "" {
+		cfg.Port = strings.TrimSpace(*portFlag)
+	}
+	cfg.Port = pickPort(cfg.Bind, cfg.Port)
 	log := NewLogger()
+	plat := InitPlatform(log)
 	log.Info("athena booting",
 		"model", cfg.Model,
 		"chat_model", cfg.ChatModel,
-		"goos", runtime.GOOS,
-		"goarch", runtime.GOARCH,
+		"goos", plat.OS,
+		"goarch", plat.Arch,
+		"shell", plat.Shell,
+		"desktop", plat.Desktop,
 		"go", runtime.Version(),
 	)
 	if cfg.TelegramBotToken != "" && cfg.TelegramChatID != "" {
@@ -41,7 +84,19 @@ func main() {
 
 	monitor := NewMonitor()
 	approvals := NewApprovalManager()
-	agent := NewAgent(cfg, browser, monitor, nil, log, approvals)
+	db, dataDirPath, err := OpenDB()
+	if err != nil {
+		log.Error("database open failed", "err", err)
+		os.Exit(1)
+	}
+	defer db.Close()
+	mem := NewMemoryStore(db, dataDirPath)
+	sess := NewSessionStore(db, dataDirPath)
+	sess.Folders = NewFolderStore(db, dataDirPath)
+	prov := NewProviderStore(db, dataDirPath)
+	wid := NewWidgetStore(db, dataDirPath)
+	cal := NewCalendarStore(db, dataDirPath)
+	agent := NewAgent(cfg, browser, monitor, nil, log, approvals, mem, sess, prov, wid, cal)
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
 		defer cancel()
@@ -56,38 +111,124 @@ func main() {
 		log.Info("tts warmup ready")
 	}()
 
-	runFn := func(ctx context.Context, prompt string) (string, error) {
-		_, err := agent.Run(ctx, "scheduler", prompt)
+	runFn := func(ctx context.Context, task ScheduledTask) (string, error) {
+		res, err := agent.Run(ctx, "scheduler", task.Prompt, "")
 		if err != nil {
 			log.Error("cron prompt failed", "err", err)
 		}
+		if res != "" && strings.TrimSpace(task.Channel) != "" && normalizeChannel(task.Channel) != "none" {
+			agent.deliver(task.Channel, res)
+		}
 		return "", err
 	}
-	sched := NewScheduler("data/cron.json", runFn)
+	sched := NewScheduler(db, runFn)
 	agent.sched = sched
 
+	go func() {
+		tick := time.NewTicker(10 * time.Second)
+		defer tick.Stop()
+		for range tick.C {
+			for _, e := range cal.Due() {
+				text := e.Title
+				if strings.TrimSpace(e.Note) != "" {
+					text += ": " + strings.TrimSpace(e.Note)
+				}
+				agent.deliver(e.Channel, "Hatırlatma: "+text)
+				cal.MarkDone(e.ID)
+				log.Info("reminder delivered", "id", e.ID)
+			}
+			cal.Prune()
+		}
+	}()
+
 	srv := NewServer(cfg, agent, monitor, sched, log)
+	handler := srv.Routes()
 	httpSrv := &http.Server{
-		Addr:              net.JoinHostPort(cfg.Bind, cfg.Port),
-		Handler:           srv.Routes(),
+		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
-		ReadTimeout:       15 * time.Second,
-		WriteTimeout:      120 * time.Second,
+		ReadTimeout:       10 * time.Minute,
+		WriteTimeout:      10 * time.Minute,
 		IdleTimeout:       60 * time.Second,
 		MaxHeaderBytes:    1 << 20,
 	}
+	primary, primaryURL := listenPrimary(log, cfg.Bind, cfg.Port)
+	srv.AddAccessURL(primaryURL)
+	extra, extraURL := listenLoopbackExtra(cfg.Bind, cfg.Port, primary)
+	if extraURL != "" {
+		srv.AddAccessURL(extraURL)
+	}
 
 	go func() {
-		log.Info("listening", "addr", httpSrv.Addr)
-		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		log.Info("listening", "addr", primary.Addr().String())
+		if err := httpSrv.Serve(primary); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Error("http server", "err", err)
 			os.Exit(1)
 		}
 	}()
+	if extra != nil {
+		go func() {
+			log.Info("listening", "addr", extra.Addr().String())
+			if err := httpSrv.Serve(extra); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				log.Warn("yerel dinleyici", "err", err)
+			}
+		}()
+	}
+	for _, u := range srv.AccessURLs() {
+		log.Info("erisim adresi", "url", u)
+	}
+	if wantTailscale && strings.HasPrefix(primary.Addr().String(), "127.0.0.1:") {
+		go attachTailscale(log, srv, httpSrv, cfg.Port)
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		srv.bootstrapPhone(ctx)
+	}()
+
+	guiClosed := make(chan struct{})
+
+	if *openUI {
+		url := fmt.Sprintf("http://127.0.0.1:%s/", cfg.Port)
+		switch runtime.GOOS {
+		case "windows":
+			if *appMode {
+				go func() {
+					time.Sleep(1200 * time.Millisecond)
+					if err := RunGUI(url); err != nil {
+						log.Warn("masaustu pencere acilamadi, tarayici kullaniliyor", "err", err)
+						ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+						defer cancel()
+						if _, oerr := browser.OpenURL(ctx, url, ""); oerr != nil {
+							log.Warn("auto open failed", "url", url, "err", oerr)
+						}
+						return
+					}
+					log.Info("app window closed")
+					close(guiClosed)
+				}()
+			}
+		default:
+			if *appMode {
+				go func() {
+					time.Sleep(1200 * time.Millisecond)
+					ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+					defer cancel()
+					if _, err := browser.OpenURL(ctx, url, ""); err != nil {
+						log.Warn("auto open failed", "url", url, "err", err)
+					} else {
+						log.Info("app opened", "url", url)
+					}
+				}()
+			}
+		}
+	}
 
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
-	<-stop
+	select {
+	case <-stop:
+	case <-guiClosed:
+	}
 	log.Info("shutting down")
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

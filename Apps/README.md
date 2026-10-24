@@ -1,1 +1,0 @@
-windows: https://www.mediafire.com/file/tl0v5yqirhz9oub/Athena-electron-windows-amd64.zip/file

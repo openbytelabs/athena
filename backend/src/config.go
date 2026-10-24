@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -19,9 +20,17 @@ type Config struct {
 	ChatBaseURL      string
 	ChatModel        string
 	Model            string
+	RouterModel      string
 	Port             string
 	Bind             string
+	BindLocked       bool
+	HTTPSMode        string
+	HTTPSPort        string
+	HTTPSHost        string
+	HTTPSCert        string
+	HTTPSKey         string
 	APIToken         string
+	AccessMode       string
 	AllowedOrigins   []string
 	WhisperModel     string
 	TTSVoice         string
@@ -34,18 +43,37 @@ type Config struct {
 	SynapicAPIKey    string
 }
 
+var appModeActive = false
+
 func LoadConfig() *Config {
-	_ = godotenv.Load()
+	if appModeActive {
+		_ = godotenv.Load(filepath.Join(dataDir(), ".env"))
+	} else {
+		_ = godotenv.Load()
+		if _, err := os.Stat(".env"); err != nil {
+			if exe, err := os.Executable(); err == nil {
+				_ = godotenv.Load(filepath.Join(filepath.Dir(exe), ".env"))
+			}
+		}
+	}
 	cfg := &Config{
 		GroqAPIKey:       getenv("GROQ_API_KEY", ""),
 		GroqBaseURL:      getenv("GROQ_BASE_URL", "https://api.groq.com/openai/v1"),
 		ChatAPIKey:       strings.TrimSpace(os.Getenv("ATHENA_CHAT_API_KEY")),
 		ChatBaseURL:      getenv("ATHENA_CHAT_BASE_URL", "https://text.pollinations.ai/openai"),
 		ChatModel:        getenv("ATHENA_CHAT_MODEL", "openai"),
-		Model:            getenv("ATHENA_MODEL", "qwen/qwen3.8-27b"),
+		RouterModel:      getenv("ATHENA_ROUTER_MODEL", "openai"),
+		Model:            getenv("ATHENA_MODEL", ""),
 		Port:             getenv("ATHENA_PORT", "7777"),
-		Bind:             getenv("ATHENA_BIND", "127.0.0.1"),
+		Bind:             getenv("ATHENA_BIND", "0.0.0.0"),
+		BindLocked:       strings.TrimSpace(os.Getenv("ATHENA_BIND")) != "",
+		HTTPSMode:        normalizeHTTPSMode(getenv("ATHENA_HTTPS", "auto")),
+		HTTPSPort:        getenv("ATHENA_HTTPS_PORT", "8443"),
+		HTTPSHost:        normalizeHTTPSHost(os.Getenv("ATHENA_HTTPS_HOST")),
+		HTTPSCert:        strings.TrimSpace(os.Getenv("ATHENA_HTTPS_CERT")),
+		HTTPSKey:         strings.TrimSpace(os.Getenv("ATHENA_HTTPS_KEY")),
 		APIToken:         strings.TrimSpace(os.Getenv("ATHENA_API_TOKEN")),
+		AccessMode:       normalizeAccessMode(getenv("ATHENA_ACCESS_MODE", "approval")),
 		WhisperModel:     getenv("ATHENA_WHISPER_MODEL", "whisper-large-v3-turbo"),
 		TTSVoice:         getenv("ATHENA_TTS_VOICE", "tr-TR-AhmetNeural"),
 		STTLanguage:      getenv("ATHENA_STT_LANGUAGE", "tr"),
@@ -61,6 +89,11 @@ func LoadConfig() *Config {
 	} else {
 		cfg.Port = strconv.Itoa(p)
 	}
+	if p, err := strconv.Atoi(strings.TrimSpace(cfg.HTTPSPort)); err != nil || p < 1 || p > 65535 {
+		cfg.HTTPSPort = "8443"
+	} else {
+		cfg.HTTPSPort = strconv.Itoa(p)
+	}
 	if cfg.DiscordWebhook != "" {
 		if u, err := url.Parse(cfg.DiscordWebhook); err != nil || u.Scheme != "https" || u.Host == "" {
 			cfg.DiscordWebhook = ""
@@ -73,7 +106,7 @@ func LoadConfig() *Config {
 	}
 	cfg.Bind = strings.TrimSpace(cfg.Bind)
 	if cfg.Bind == "" || len(cfg.Bind) > 253 {
-		cfg.Bind = "127.0.0.1"
+		cfg.Bind = "0.0.0.0"
 	}
 	if u, err := url.Parse(cfg.GroqBaseURL); err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
 		cfg.GroqBaseURL = "https://api.groq.com/openai/v1"
@@ -91,8 +124,7 @@ func LoadConfig() *Config {
 		}
 	}
 	if cfg.GroqAPIKey == "" {
-		slog.Error("GROQ_API_KEY missing in .env")
-		os.Exit(1)
+		slog.Warn("GROQ_API_KEY tanimsiz, ses yaziya cevirme kapali basliyor. Ayarlar ekranindan eklenebilir.")
 	}
 	return cfg
 }
@@ -102,6 +134,17 @@ func getenv(k, def string) string {
 		return v
 	}
 	return def
+}
+
+func normalizeAccessMode(v string) string {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "full", "tam":
+		return "full"
+	case "limited", "sinirli":
+		return "limited"
+	default:
+		return "approval"
+	}
 }
 
 func NewLogger() *slog.Logger {
