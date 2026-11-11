@@ -115,6 +115,30 @@
 <div v-if="main.error" class="account-err">{{ main.error }}</div>
 <p class="side-note">Sesli arama için giriş zorunludur. Şifre en az 10 karakter olmalı.</p>
 </div>
+<div class="card">
+<h3><i class="fa-solid fa-desktop"></i> Bu bilgisayar</h3>
+<p>Aynı hesaba giriş yapan iPhone, bu bilgisayarı hesap üzerinden bulur. Ayrıca IP, Tailscale veya anahtar girmen gerekmez.</p>
+<div class="account-box">
+<div class="account-row">
+<span>Durum</span>
+<b>{{ computerLinked ? (computerSameUser ? "Hesaba bağlı" : "Başka hesaba bağlı") : "Bağlı değil" }}</b>
+</div>
+<div v-if="computerLinked" class="account-row"><span>Cihaz</span><b>{{ computer.server_id }}</b></div>
+<div v-if="computerLinked && computer.last_error" class="account-row"><span>Son hata</span><b>{{ computer.last_error }}</b></div>
+<div class="row">
+<button v-if="!computerLinked || !computerSameUser" class="btn btn-primary" :disabled="computerBusy || !main.token" @click="linkComputer">
+<i class="fa-solid fa-link"></i> {{ computerBusy ? "Bağlanıyor..." : "Bu bilgisayarı hesaba bağla" }}
+</button>
+<button v-else class="btn" :disabled="computerBusy" @click="unlinkComputer">
+<i class="fa-solid fa-link-slash"></i> {{ computerBusy ? "Bekle..." : "Bağlantıyı kaldır" }}
+</button>
+<button class="btn" :disabled="computerBusy" @click="loadComputer"><i class="fa-solid fa-rotate-right"></i> Durumu yenile</button>
+</div>
+</div>
+<div v-if="computerNotice" class="account-ok">{{ computerNotice }}</div>
+<div v-if="computerError" class="account-err">{{ computerError }}</div>
+<p class="side-note">Bağlantı bu bilgisayarda kalıcıdır. Uygulama yeniden açıldığında otomatik olarak hesaba döner.</p>
+</div>
 </div>
 <div v-if="tab === 'phone'" class="card-grid">
 <div class="card card-wide phone-card">
@@ -446,7 +470,7 @@
 <script setup>
 import { computed, onMounted, ref, watch } from "vue";
 import { addEvent, addMemory, addProvider, addWidget, checkHealth, deleteEvent, deleteMemory, deleteProvider, deleteWidget, loadEvents, loadKeys, loadMemory, loadPhone, loadPlatform, loadProviders, loadWidgets, runIntegrationTest, saveChatModel, saveKeys, savePhone, saveToken, setView, speakText, store, testProvider, updateWidget } from "../api.js";
-import { main, mainActivateProvider, mainAddProvider, mainDeactivateProvider, mainDeleteProvider, mainLoadProviders, mainLogin, mainLogout, mainRefreshMe, mainRegister, mainTestProvider, saveMainConfig } from "../mainapi.js";
+import { main, mainActivateProvider, mainAddProvider, mainComputerStatus, mainDeactivateProvider, mainDeleteProvider, mainLinkComputer, mainLoadProviders, mainLogin, mainLogout, mainRefreshMe, mainRegister, mainTestProvider, mainUnlinkComputer, saveMainConfig } from "../mainapi.js";
 const sections = [
   { id: "genel", label: "Genel", icon: "fa-solid fa-gear", group: "Genel" },
   { id: "hesap", label: "Hesap", icon: "fa-solid fa-user", group: "Genel" },
@@ -465,6 +489,55 @@ const authMode = ref("login");
 const authEmail = ref("");
 const authName = ref("");
 const authPassword = ref("");
+const computer = ref(null);
+const computerBusy = ref(false);
+const computerNotice = ref("");
+const computerError = ref("");
+const computerLinked = computed(() => !!(computer.value && computer.value.node && computer.value.server_id));
+const computerSameUser = computed(() => {
+  const linked = String((computer.value || {}).user_id || "");
+  const current = String((main.user || {}).id || "");
+  if (!linked || !current) return true;
+  return linked === current;
+});
+async function loadComputer() {
+  try {
+    computer.value = await mainComputerStatus();
+    computerError.value = "";
+  } catch {
+    computer.value = null;
+  }
+}
+async function linkComputer() {
+  computerBusy.value = true;
+  computerNotice.value = "";
+  computerError.value = "";
+  saveMainConfig({ url: mainUrl.value, clientId: mainClientId.value, clientSecret: mainClientSecret.value });
+  try {
+    const out = await mainLinkComputer();
+    computer.value = out || null;
+    computerNotice.value = "Bu bilgisayar hesaba bağlandı.";
+    await loadComputer();
+  } catch (err) {
+    computerError.value = err.message || "Bu bilgisayar hesaba bağlanamadı.";
+  } finally {
+    computerBusy.value = false;
+  }
+}
+async function unlinkComputer() {
+  computerBusy.value = true;
+  computerNotice.value = "";
+  computerError.value = "";
+  try {
+    await mainUnlinkComputer();
+    computerNotice.value = "Bilgisayar bağlantısı kaldırıldı.";
+    await loadComputer();
+  } catch (err) {
+    computerError.value = err.message || "Bilgisayar bağlantısı kaldırılamadı.";
+  } finally {
+    computerBusy.value = false;
+  }
+}
 function saveMain() {
   if (!mainUrl.value.trim()) {
     main.error = "Sunucu adresi gerekli.";
@@ -488,10 +561,15 @@ async function submitAuth() {
     authEmail.value = "";
     authName.value = "";
     authPassword.value = "";
+    await loadComputer();
   }
 }
 async function logout() {
+  if (computerLinked.value) {
+    try { await mainUnlinkComputer(); } catch {}
+  }
   await mainLogout();
+  await loadComputer();
 }
 async function refreshAccount() {
   await mainRefreshMe();
@@ -857,6 +935,7 @@ function addMem() {
 function delMem(id) { deleteMemory(id); }
 watch(tab, (v) => {
   if (v === "phone") loadPhone();
+  if (v === "hesap") loadComputer();
 });
 onMounted(() => {
   loadKeys();
@@ -866,6 +945,7 @@ onMounted(() => {
   loadProviders();
   loadWidgets();
   loadEvents();
+  loadComputer();
   if (main.token) mainLoadProviders();
 });
 </script>

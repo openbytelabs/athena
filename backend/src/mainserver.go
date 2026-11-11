@@ -92,7 +92,9 @@ func NewMainClient(cfg *Config, log *slog.Logger) *MainClient {
 		},
 	}
 	statePath := ""
-	if d := strings.TrimSpace(dataDir()); d != "" {
+	if explicit := strings.TrimSpace(cfg.MainStatePath); explicit != "" {
+		statePath = explicit
+	} else if d := strings.TrimSpace(dataDir()); d != "" {
 		statePath = filepath.Join(d, "main-node.json")
 	}
 	c := &MainClient{
@@ -310,15 +312,14 @@ func (c *MainClient) registerNode(ctx context.Context) error {
 		headers["Authorization"] = "Bearer " + nodeCredential
 	} else if c.cfg.MainEnrollmentKey != "" {
 		headers["X-Enrollment-Key"] = c.cfg.MainEnrollmentKey
-	} else {
+	} else if c.userTokenValue() == "" {
 		return errors.New("main node credentials not configured")
 	}
 	if c.cfg.MainEmail != "" && c.cfg.MainPassword != "" {
-		if err := c.ensureUser(ctx); err == nil {
-			if token := c.userTokenValue(); token != "" {
-				headers["X-User-Token"] = token
-			}
-		}
+		_ = c.ensureUser(ctx)
+	}
+	if token := c.userTokenValue(); token != "" {
+		headers["X-User-Token"] = token
 	}
 	raw, err := c.call(ctx, http.MethodPost, "/api/v1/servers/register", payload, false, headers)
 	if err != nil {
@@ -396,6 +397,11 @@ func (c *MainClient) sendHeartbeat(ctx context.Context) error {
 			if token := c.userTokenValue(); token != "" {
 				headers["X-User-Token"] = token
 			}
+		}
+	}
+	if _, ok := headers["X-User-Token"]; !ok {
+		if token := c.userTokenValue(); token != "" {
+			headers["X-User-Token"] = token
 		}
 	}
 	_, err := c.call(ctx, http.MethodPost, "/api/v1/servers/heartbeat", payload, false, headers)
@@ -481,6 +487,75 @@ func (c *MainClient) NodeID() string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.serverID
+}
+
+func (c *MainClient) VerifyUser(ctx context.Context) (string, error) {
+	if c == nil {
+		return "", errors.New("main server not configured")
+	}
+	raw, err := c.call(ctx, http.MethodGet, "/api/v1/auth/me", nil, true, nil)
+	if err != nil {
+		return "", err
+	}
+	var out struct {
+		User struct {
+			ID string `json:"id"`
+		} `json:"user"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return "", err
+	}
+	id := strings.TrimSpace(out.User.ID)
+	if id == "" {
+		return "", errors.New("main server returned no user")
+	}
+	c.mu.Lock()
+	c.userID = id
+	c.mu.Unlock()
+	return id, nil
+}
+
+func (c *MainClient) SetPresence(ctx context.Context) error {
+	if c == nil {
+		return errors.New("main server not configured")
+	}
+	c.mu.Lock()
+	userID := c.userID
+	serverID := c.serverID
+	c.mu.Unlock()
+	if userID == "" || serverID == "" {
+		return errors.New("main node not registered")
+	}
+	_, err := c.call(ctx, http.MethodPost, "/api/v1/users/"+url.PathEscape(userID)+"/presence", map[string]any{"node_id": serverID}, true, nil)
+	return err
+}
+
+func (c *MainClient) ClearPresence(ctx context.Context) error {
+	if c == nil {
+		return errors.New("main server not configured")
+	}
+	c.mu.Lock()
+	userID := c.userID
+	c.mu.Unlock()
+	if userID == "" {
+		return nil
+	}
+	_, err := c.call(ctx, http.MethodPost, "/api/v1/users/"+url.PathEscape(userID)+"/presence", map[string]any{"node_id": ""}, true, nil)
+	return err
+}
+
+func (c *MainClient) UnregisterNode(ctx context.Context) error {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	serverID := c.serverID
+	c.mu.Unlock()
+	if serverID == "" {
+		return nil
+	}
+	_, err := c.call(ctx, http.MethodPost, "/api/v1/servers/unregister", map[string]any{"node_id": serverID}, true, nil)
+	return err
 }
 
 func (c *MainClient) VerifyNodeRequest(r *http.Request, body []byte) error {
@@ -970,11 +1045,11 @@ func (s *Server) handleMainStatus(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	if s.main == nil {
-		writeJSON(w, http.StatusOK, map[string]any{"enabled": false})
+	if client := s.mainClient(); client != nil {
+		writeJSON(w, http.StatusOK, client.Status())
 		return
 	}
-	writeJSON(w, http.StatusOK, s.main.Status())
+	writeJSON(w, http.StatusOK, map[string]any{"enabled": false})
 }
 
 func (s *Server) handleMainSearch(w http.ResponseWriter, r *http.Request) {
@@ -997,8 +1072,8 @@ func (s *Server) handleMainSearch(w http.ResponseWriter, r *http.Request) {
 	source := "local"
 	reply := ""
 	var err error
-	if s.main != nil {
-		reply, err = s.main.Search(r.Context(), query)
+	if client := s.mainClient(); client != nil {
+		reply, err = client.Search(r.Context(), query)
 		if err == nil {
 			source = "main"
 		}
@@ -1018,7 +1093,8 @@ func (s *Server) handleNodeExecute(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	if s.main == nil {
+	client := s.mainClient()
+	if client == nil {
 		writeErr(w, http.StatusNotFound, "main server disabled")
 		return
 	}
@@ -1027,7 +1103,7 @@ func (s *Server) handleNodeExecute(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid body")
 		return
 	}
-	if err := s.main.VerifyNodeRequest(r, body); err != nil {
+	if err := client.VerifyNodeRequest(r, body); err != nil {
 		writeErr(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
@@ -1052,13 +1128,13 @@ func (s *Server) handleNodeExecute(w http.ResponseWriter, r *http.Request) {
 		reply, err := s.agent.RunWithOptions(ctx, cleanSession(cp.Session), cp.Message, cp.Model, normalizeRequestProvider(cp.Provider), RunOptions{SuppressSchedule: cp.SuppressSchedule})
 		if err != nil {
 			writeJSON(w, http.StatusOK, map[string]any{
-				"ok": false, "service": "chat", "node_id": s.main.NodeID(),
+				"ok": false, "service": "chat", "node_id": client.NodeID(),
 				"error": truncateRunes(err.Error(), 200),
 			})
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"ok": true, "service": "chat", "node_id": s.main.NodeID(),
+			"ok": true, "service": "chat", "node_id": client.NodeID(),
 			"result": map[string]any{
 				"reply":   SanitizeForSpeech(reply),
 				"session": cleanSession(cp.Session),
@@ -1067,15 +1143,15 @@ func (s *Server) handleNodeExecute(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	service, result, err := s.main.ExecuteNodeService(r.Context(), body)
+	service, result, err := client.ExecuteNodeService(r.Context(), body)
 	if err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{
-			"ok": false, "service": service, "node_id": s.main.NodeID(),
+			"ok": false, "service": service, "node_id": client.NodeID(),
 			"error": truncateRunes(err.Error(), 200),
 		})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok": true, "service": service, "node_id": s.main.NodeID(), "result": result,
+		"ok": true, "service": service, "node_id": client.NodeID(), "result": result,
 	})
 }

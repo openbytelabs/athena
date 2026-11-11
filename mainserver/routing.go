@@ -1228,9 +1228,13 @@ func (a *App) handleDrainServer(w http.ResponseWriter, r *http.Request) {
 func (a *App) handleRegisterServer(w http.ResponseWriter, r *http.Request) {
 	node, ok := a.auth.NodeFromRequest(r)
 	enrollment := false
+	accountEnrollment := false
 	if !ok {
 		if a.auth.IsEnrollment(r) {
 			enrollment = true
+		} else if _, valid := a.auth.UserFromToken(r.Header.Get("X-User-Token")); valid {
+			enrollment = true
+			accountEnrollment = true
 		} else {
 			writeErr(w, http.StatusUnauthorized, "node authentication required")
 			return
@@ -1282,7 +1286,7 @@ func (a *App) handleRegisterServer(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusInternalServerError, "could not enroll server")
 			return
 		}
-		a.log.Info("server enrolled", "server_id", id, "address", node.Address, "port", node.Port)
+		a.log.Info("server enrolled", "server_id", id, "address", node.Address, "port", node.Port, "account", accountEnrollment)
 	}
 	a.store.SetServerHeartbeat(Heartbeat{
 		ServerID: node.ID, Hostname: cleanText(req.Hostname, 200), Address: strings.TrimSpace(req.Address),
@@ -1308,6 +1312,34 @@ func (a *App) handleRegisterServer(w http.ResponseWriter, r *http.Request) {
 			"scheme":    mainScheme(a.cfg),
 		},
 	})
+}
+
+func (a *App) handleUnregisterServer(w http.ResponseWriter, r *http.Request) {
+	user, _, ok := a.auth.RequireUser(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		NodeID string `json:"node_id"`
+	}
+	if !decodeJSON(w, r, 4<<10, &req, true) {
+		return
+	}
+	nodeID := strings.TrimSpace(req.NodeID)
+	node := a.store.GetServer(nodeID)
+	if node == nil || node.OwnerUserID != user.ID {
+		writeErr(w, http.StatusNotFound, "node not found")
+		return
+	}
+	if !a.store.DeleteServer(node.ID) {
+		writeErr(w, http.StatusConflict, "node could not be removed")
+		return
+	}
+	if user.ConnectedNode == node.ID {
+		_ = a.store.SetUserPresence(user.ID, "")
+	}
+	a.log.Info("server unregistered by owner", "server_id", node.ID, "user_id", user.ID)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "node_id": node.ID})
 }
 
 func mainScheme(cfg *Config) string {

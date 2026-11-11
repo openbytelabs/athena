@@ -339,6 +339,7 @@ func (a *App) Routes() http.Handler {
 	mux.HandleFunc("POST /api/v1/servers", a.handleProvisionServer)
 	mux.HandleFunc("GET /api/v1/servers/discovery", a.handleDiscovery)
 	mux.HandleFunc("POST /api/v1/servers/register", a.handleRegisterServer)
+	mux.HandleFunc("POST /api/v1/servers/unregister", a.handleUnregisterServer)
 	mux.HandleFunc("POST /api/v1/servers/heartbeat", a.handleHeartbeat)
 	mux.HandleFunc("GET /api/v1/servers/{id}", a.handleGetServer)
 	mux.HandleFunc("DELETE /api/v1/servers/{id}", a.handleDeleteServer)

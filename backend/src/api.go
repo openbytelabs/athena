@@ -25,6 +25,8 @@ type Server struct {
 	cfg           *Config
 	agent         *Agent
 	main          *MainClient
+	mainMu        sync.RWMutex
+	mainCancel    context.CancelFunc
 	monitor       *Monitor
 	sched         *Scheduler
 	log           *slog.Logger
@@ -254,6 +256,8 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("/api/control/files/send", s.handleControlSend)
 	mux.HandleFunc("/api/phone", s.handlePhone)
 	mux.HandleFunc("/api/main", s.handleMainStatus)
+	mux.HandleFunc("/api/main/link", s.handleMainLink)
+	mux.HandleFunc("/api/main/unlink", s.handleMainUnlink)
 	mux.HandleFunc("/api/main/search", s.handleMainSearch)
 	mux.HandleFunc("/api/athena/call", s.handleAthenaCall)
 	mux.HandleFunc("/api/v1/node/execute", s.handleNodeExecute)

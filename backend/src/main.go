@@ -40,6 +40,7 @@ func main() {
 	flag.Parse()
 	appModeActive = *appMode
 	cfg := LoadConfig()
+	applyMainLink(cfg)
 	if strings.TrimSpace(*bindFlag) != "" {
 		cfg.Bind = strings.TrimSpace(*bindFlag)
 		cfg.BindLocked = true

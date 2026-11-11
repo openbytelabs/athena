@@ -112,7 +112,8 @@ func (s *Server) handleAthenaCall(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	if s.main == nil {
+	client := s.mainClient()
+	if client == nil {
 		writeErr(w, http.StatusNotFound, "main server disabled")
 		return
 	}
@@ -122,7 +123,7 @@ func (s *Server) handleAthenaCall(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, 8<<10, &req) {
 		return
 	}
-	out, err := s.main.RingOwner(r.Context(), req.Message, "athena")
+	out, err := client.RingOwner(r.Context(), req.Message, "athena")
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, truncateRunes(err.Error(), 200))
 		return

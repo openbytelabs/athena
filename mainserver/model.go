@@ -1060,18 +1060,13 @@ func (s *Store) Prune(now int64) {
 		if u.ConnectedNode == "" {
 			continue
 		}
-		found := false
-		for _, c := range s.state.Connections {
-			if c.UserID == u.ID && c.NodeID == u.ConnectedNode && c.Status == "open" {
-				found = true
-				break
-			}
+		n := s.state.Servers[u.ConnectedNode]
+		if n != nil && !n.Revoked && n.Status != "offline" {
+			continue
 		}
-		if !found {
-			u.ConnectedNode = ""
-			u.ConnectedAt = 0
-			changed = true
-		}
+		u.ConnectedNode = ""
+		u.ConnectedAt = 0
+		changed = true
 	}
 	if changed {
 		s.dirty = true

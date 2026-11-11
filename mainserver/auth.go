@@ -168,6 +168,18 @@ func (a *Auth) IsEnrollment(r *http.Request) bool {
 	return subtle.ConstantTimeCompare([]byte(key), []byte(a.cfg.EnrollmentKey)) == 1
 }
 
+func (a *Auth) UserFromToken(raw string) (*User, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, false
+	}
+	_, user, err := a.store.GetSessionByToken(raw)
+	if err != nil || user == nil {
+		return nil, false
+	}
+	return user, true
+}
+
 type rateLimiter struct {
 	mu     sync.Mutex
 	hits   map[string][]int64

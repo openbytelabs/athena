@@ -51,6 +51,7 @@ type Config struct {
 	MainNode           bool
 	MainNodeID         string
 	MainNodeCredential string
+	MainStatePath      string
 	MainPublicURL      string
 	MainServices       []string
 	MainCapacity       int

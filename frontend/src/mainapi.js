@@ -68,6 +68,58 @@ export function mainConfigured() {
   return !!(main.url && main.clientId && main.clientSecret);
 }
 
+function localHeaders(extra) {
+  const headers = Object.assign({}, extra || {});
+  const token = readValue("athena-token", "");
+  if (token) headers["X-Api-Key"] = token;
+  return headers;
+}
+
+export async function mainComputerStatus() {
+  const res = await fetch("/api/main", { headers: localHeaders() });
+  if (!res.ok) throw new Error("Yerel arka uç yanıt vermedi.");
+  return await res.json();
+}
+
+export async function mainLinkComputer() {
+  if (!main.url || !main.clientId || !main.clientSecret) throw new Error("Önce ana sunucu ayarlarını kaydet.");
+  if (!main.token || !main.user) throw new Error("Önce hesaba giriş yap.");
+  const res = await fetch("/api/main/link", {
+    method: "POST",
+    headers: localHeaders({ "Content-Type": "application/json" }),
+    body: JSON.stringify({
+      url: base(),
+      client_id: main.clientId,
+      client_secret: main.clientSecret,
+      user_token: main.token
+    })
+  });
+  const type = res.headers.get("Content-Type") || "";
+  const data = type.includes("application/json") ? await res.json().catch(() => ({})) : {};
+  if (!res.ok) {
+    const err = new Error(data.error || "Bu bilgisayar hesaba bağlanamadı.");
+    err.status = res.status;
+    throw err;
+  }
+  return data;
+}
+
+export async function mainUnlinkComputer() {
+  const res = await fetch("/api/main/unlink", {
+    method: "POST",
+    headers: localHeaders({ "Content-Type": "application/json" }),
+    body: "{}"
+  });
+  const type = res.headers.get("Content-Type") || "";
+  const data = type.includes("application/json") ? await res.json().catch(() => ({})) : {};
+  if (!res.ok) {
+    const err = new Error(data.error || "Bilgisayar bağlantısı kaldırılamadı.");
+    err.status = res.status;
+    throw err;
+  }
+  return data;
+}
+
 export function saveMainConfig(values) {
   main.url = String(values.url || "").trim().replace(/\/+$/, "");
   main.clientId = String(values.clientId || "").trim();
