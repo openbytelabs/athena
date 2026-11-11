@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -13,53 +14,113 @@ import (
 )
 
 type Config struct {
-	GroqAPIKey       string
-	GroqBaseURL      string
-	ChatAPIKey       string
-	ChatBaseURL      string
-	ChatModel        string
-	Model            string
-	Port             string
-	Bind             string
-	APIToken         string
-	AllowedOrigins   []string
-	WhisperModel     string
-	TTSVoice         string
-	STTLanguage      string
-	TelegramBotToken string
-	TelegramChatID   string
-	SlackBotToken    string
-	SlackChannelID   string
-	DiscordWebhook   string
-	SynapicAPIKey    string
+	GroqAPIKey         string
+	GroqBaseURL        string
+	ChatAPIKey         string
+	ChatBaseURL        string
+	ChatModel          string
+	Model              string
+	RouterModel        string
+	Port               string
+	Bind               string
+	BindLocked         bool
+	HTTPSMode          string
+	HTTPSPort          string
+	HTTPSHost          string
+	HTTPSCert          string
+	HTTPSKey           string
+	APIToken           string
+	AccessMode         string
+	AllowedOrigins     []string
+	WhisperModel       string
+	TTSVoice           string
+	STTLanguage        string
+	TelegramBotToken   string
+	TelegramChatID     string
+	SlackBotToken      string
+	SlackChannelID     string
+	DiscordWebhook     string
+	SynapicAPIKey      string
+	MainURL            string
+	MainClientID       string
+	MainClientSecret   string
+	MainEmail          string
+	MainPassword       string
+	MainUserToken      string
+	MainEnrollmentKey  string
+	MainNode           bool
+	MainNodeID         string
+	MainNodeCredential string
+	MainPublicURL      string
+	MainServices       []string
+	MainCapacity       int
+	MainInsecureTLS    bool
 }
 
+var appModeActive = false
+
 func LoadConfig() *Config {
-	_ = godotenv.Load()
+	if appModeActive {
+		_ = godotenv.Load(filepath.Join(dataDir(), ".env"))
+	} else {
+		_ = godotenv.Load()
+		if _, err := os.Stat(".env"); err != nil {
+			if exe, err := os.Executable(); err == nil {
+				_ = godotenv.Load(filepath.Join(filepath.Dir(exe), ".env"))
+			}
+		}
+	}
 	cfg := &Config{
-		GroqAPIKey:       getenv("GROQ_API_KEY", ""),
-		GroqBaseURL:      getenv("GROQ_BASE_URL", "https://api.groq.com/openai/v1"),
-		ChatAPIKey:       strings.TrimSpace(os.Getenv("ATHENA_CHAT_API_KEY")),
-		ChatBaseURL:      getenv("ATHENA_CHAT_BASE_URL", "https://text.pollinations.ai/openai"),
-		ChatModel:        getenv("ATHENA_CHAT_MODEL", "openai"),
-		Model:            getenv("ATHENA_MODEL", "qwen/qwen3.8-27b"),
-		Port:             getenv("ATHENA_PORT", "7777"),
-		Bind:             getenv("ATHENA_BIND", "127.0.0.1"),
-		APIToken:         strings.TrimSpace(os.Getenv("ATHENA_API_TOKEN")),
-		WhisperModel:     getenv("ATHENA_WHISPER_MODEL", "whisper-large-v3-turbo"),
-		TTSVoice:         getenv("ATHENA_TTS_VOICE", "tr-TR-AhmetNeural"),
-		STTLanguage:      getenv("ATHENA_STT_LANGUAGE", "tr"),
-		TelegramBotToken: getenv("TELEGRAM_BOT_TOKEN", ""),
-		TelegramChatID:   getenv("TELEGRAM_CHAT_ID", ""),
-		SlackBotToken:    getenv("SLACK_BOT_TOKEN", ""),
-		SlackChannelID:   getenv("SLACK_CHANNEL_ID", ""),
-		DiscordWebhook:   strings.TrimSpace(os.Getenv("DISCORD_WEBHOOK_URL")),
-		SynapicAPIKey:    strings.TrimSpace(os.Getenv("SYNAPIC_API_KEY")),
+		GroqAPIKey:         getenv("GROQ_API_KEY", ""),
+		GroqBaseURL:        getenv("GROQ_BASE_URL", "https://api.groq.com/openai/v1"),
+		ChatAPIKey:         strings.TrimSpace(os.Getenv("ATHENA_CHAT_API_KEY")),
+		ChatBaseURL:        getenv("ATHENA_CHAT_BASE_URL", "https://text.pollinations.ai/openai"),
+		ChatModel:          getenv("ATHENA_CHAT_MODEL", "openai"),
+		RouterModel:        getenv("ATHENA_ROUTER_MODEL", "openai"),
+		Model:              getenv("ATHENA_MODEL", ""),
+		Port:               getenv("ATHENA_PORT", "7777"),
+		Bind:               getenv("ATHENA_BIND", "0.0.0.0"),
+		BindLocked:         strings.TrimSpace(os.Getenv("ATHENA_BIND")) != "",
+		HTTPSMode:          normalizeHTTPSMode(getenv("ATHENA_HTTPS", "auto")),
+		HTTPSPort:          getenv("ATHENA_HTTPS_PORT", "8443"),
+		HTTPSHost:          normalizeHTTPSHost(os.Getenv("ATHENA_HTTPS_HOST")),
+		HTTPSCert:          strings.TrimSpace(os.Getenv("ATHENA_HTTPS_CERT")),
+		HTTPSKey:           strings.TrimSpace(os.Getenv("ATHENA_HTTPS_KEY")),
+		APIToken:           strings.TrimSpace(os.Getenv("ATHENA_API_TOKEN")),
+		AccessMode:         normalizeAccessMode(getenv("ATHENA_ACCESS_MODE", "approval")),
+		WhisperModel:       getenv("ATHENA_WHISPER_MODEL", "whisper-large-v3-turbo"),
+		TTSVoice:           getenv("ATHENA_TTS_VOICE", "tr-TR-AhmetNeural"),
+		STTLanguage:        getenv("ATHENA_STT_LANGUAGE", "tr"),
+		TelegramBotToken:   getenv("TELEGRAM_BOT_TOKEN", ""),
+		TelegramChatID:     getenv("TELEGRAM_CHAT_ID", ""),
+		SlackBotToken:      getenv("SLACK_BOT_TOKEN", ""),
+		SlackChannelID:     getenv("SLACK_CHANNEL_ID", ""),
+		DiscordWebhook:     strings.TrimSpace(os.Getenv("DISCORD_WEBHOOK_URL")),
+		SynapicAPIKey:      strings.TrimSpace(os.Getenv("SYNAPIC_API_KEY")),
+		MainURL:            strings.TrimRight(strings.TrimSpace(os.Getenv("ATHENA_MAIN_URL")), "/"),
+		MainClientID:       strings.TrimSpace(os.Getenv("ATHENA_MAIN_CLIENT_ID")),
+		MainClientSecret:   strings.TrimSpace(os.Getenv("ATHENA_MAIN_CLIENT_SECRET")),
+		MainEmail:          strings.TrimSpace(os.Getenv("ATHENA_MAIN_EMAIL")),
+		MainPassword:       os.Getenv("ATHENA_MAIN_PASSWORD"),
+		MainUserToken:      strings.TrimSpace(os.Getenv("ATHENA_MAIN_USER_TOKEN")),
+		MainEnrollmentKey:  strings.TrimSpace(os.Getenv("ATHENA_MAIN_ENROLLMENT_KEY")),
+		MainNode:           getenvBool("ATHENA_MAIN_NODE", false),
+		MainNodeID:         strings.TrimSpace(os.Getenv("ATHENA_MAIN_NODE_ID")),
+		MainNodeCredential: strings.TrimSpace(os.Getenv("ATHENA_MAIN_NODE_CREDENTIAL")),
+		MainPublicURL:      strings.TrimSpace(os.Getenv("ATHENA_MAIN_PUBLIC_URL")),
+		MainServices:       getenvList("ATHENA_MAIN_SERVICES", "search,chat,calls,connections,control"),
+		MainCapacity:       getenvInt("ATHENA_MAIN_CAPACITY", 100),
+		MainInsecureTLS:    getenvBool("ATHENA_MAIN_INSECURE_TLS", false),
 	}
 	if p, err := strconv.Atoi(strings.TrimSpace(cfg.Port)); err != nil || p < 1 || p > 65535 {
 		cfg.Port = "7777"
 	} else {
 		cfg.Port = strconv.Itoa(p)
+	}
+	if p, err := strconv.Atoi(strings.TrimSpace(cfg.HTTPSPort)); err != nil || p < 1 || p > 65535 {
+		cfg.HTTPSPort = "8443"
+	} else {
+		cfg.HTTPSPort = strconv.Itoa(p)
 	}
 	if cfg.DiscordWebhook != "" {
 		if u, err := url.Parse(cfg.DiscordWebhook); err != nil || u.Scheme != "https" || u.Host == "" {
@@ -73,7 +134,7 @@ func LoadConfig() *Config {
 	}
 	cfg.Bind = strings.TrimSpace(cfg.Bind)
 	if cfg.Bind == "" || len(cfg.Bind) > 253 {
-		cfg.Bind = "127.0.0.1"
+		cfg.Bind = "0.0.0.0"
 	}
 	if u, err := url.Parse(cfg.GroqBaseURL); err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
 		cfg.GroqBaseURL = "https://api.groq.com/openai/v1"
@@ -91,8 +152,7 @@ func LoadConfig() *Config {
 		}
 	}
 	if cfg.GroqAPIKey == "" {
-		slog.Error("GROQ_API_KEY missing in .env")
-		os.Exit(1)
+		slog.Warn("GROQ_API_KEY tanimsiz, ses yaziya cevirme kapali basliyor. Ayarlar ekranindan eklenebilir.")
 	}
 	return cfg
 }
@@ -102,6 +162,53 @@ func getenv(k, def string) string {
 		return v
 	}
 	return def
+}
+
+func getenvBool(k string, def bool) bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(k))) {
+	case "1", "true", "yes", "on":
+		return true
+	case "0", "false", "no", "off":
+		return false
+	default:
+		return def
+	}
+}
+
+func getenvInt(k string, def int) int {
+	n, err := strconv.Atoi(strings.TrimSpace(os.Getenv(k)))
+	if err != nil {
+		return def
+	}
+	return n
+}
+
+func getenvList(k, def string) []string {
+	raw := os.Getenv(k)
+	if strings.TrimSpace(raw) == "" {
+		raw = def
+	}
+	seen := map[string]bool{}
+	out := make([]string, 0)
+	for _, part := range strings.Split(raw, ",") {
+		s := strings.ToLower(strings.TrimSpace(part))
+		if s != "" && !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func normalizeAccessMode(v string) string {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "full", "tam":
+		return "full"
+	case "limited", "sinirli":
+		return "limited"
+	default:
+		return "approval"
+	}
 }
 
 func NewLogger() *slog.Logger {

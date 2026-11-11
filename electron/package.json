@@ -1,0 +1,63 @@
+{
+  "name": "athena",
+  "productName": "Athena",
+  "version": "1.0.0",
+  "description": "Athena sesli ve yazili asistan",
+  "homepage": "https://github.com/athena/athena",
+  "author": "Project Athena",
+  "license": "MIT",
+  "desktopName": "athena",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "dist": "electron-builder"
+  },
+  "devDependencies": {
+    "electron": "^44.8.0",
+    "electron-builder": "^26.15.3"
+  },
+  "build": {
+    "appId": "com.projectathena.app",
+    "productName": "Athena",
+    "directories": {
+      "output": "dist_electron"
+    },
+    "asarUnpack": [
+      "bin/**/*"
+    ],
+    "files": [
+      "main.js",
+      "preload.js",
+      "package.json",
+      "bin/**/*"
+    ],
+    "mac": {
+      "target": [
+        "dmg"
+      ],
+      "icon": "../builds/assets/athena.icns",
+      "category": "public.app-category.utilities",
+      "hardenedRuntime": false,
+      "identity": null,
+      "extendInfo": {
+        "NSAppleEventsUsageDescription": "Athena, ses ve medya uygulamalarını kontrol etmek için AppleScript kullanır.",
+        "NSMicrophoneUsageDescription": "Athena, sesli komutları dinlemek için mikrofonu kullanır."
+      }
+    },
+    "win": {
+      "target": [
+        "zip"
+      ],
+      "icon": "../builds/assets/athena.ico"
+    },
+    "linux": {
+      "target": [
+        "deb"
+      ],
+      "icon": "../builds/assets/athena.png",
+      "category": "Utility",
+      "maintainer": "Project Athena",
+      "syncDesktopName": true
+    }
+  }
+}
