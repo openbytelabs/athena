@@ -128,6 +128,32 @@ func defaultAIBase(ptype string) string {
 	return "https://api.openai.com/v1"
 }
 
+func normalizeAIBase(raw, ptype string) string {
+	raw = strings.TrimSuffix(strings.TrimSpace(raw), "/")
+	if raw == "" {
+		return raw
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return raw
+	}
+	if ptype == "anthropic" {
+		switch {
+		case strings.HasSuffix(u.Path, "/v1/messages"):
+			u.Path = strings.TrimSuffix(u.Path, "/v1/messages")
+		case strings.HasSuffix(u.Path, "/v1"):
+			u.Path = strings.TrimSuffix(u.Path, "/v1")
+		}
+	} else {
+		u.Path = strings.TrimSuffix(u.Path, "/chat/completions")
+		host := strings.ToLower(u.Hostname())
+		if (host == "api.deepseek.com" || host == "api.openai.com") && (u.Path == "" || u.Path == "/") {
+			u.Path = "/v1"
+		}
+	}
+	return strings.TrimSuffix(u.String(), "/")
+}
+
 func validAIBase(raw string) bool {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil {
@@ -310,7 +336,7 @@ func (a *App) handleAIProviders(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, "model required")
 			return
 		}
-		base := strings.TrimSuffix(cleanText(req.BaseURL, 300), "/")
+		base := normalizeAIBase(cleanText(req.BaseURL, 300), ptype)
 		if base == "" {
 			base = defaultAIBase(ptype)
 		}
@@ -388,7 +414,7 @@ func (a *App) handleAIProviderItem(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if req.BaseURL != nil {
-			v := strings.TrimSuffix(cleanText(*req.BaseURL, 300), "/")
+			v := normalizeAIBase(cleanText(*req.BaseURL, 300), p.Type)
 			if v != "" && !validAIBase(v) {
 				writeErr(w, http.StatusBadRequest, "invalid base url")
 				return

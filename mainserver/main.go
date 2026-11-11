@@ -318,6 +318,7 @@ func (a *App) Routes() http.Handler {
 	mux.HandleFunc("POST /api/v1/auth/logout", a.handleLogout)
 	mux.HandleFunc("POST /api/v1/auth/refresh", a.handleRefresh)
 	mux.HandleFunc("GET /api/v1/auth/me", a.handleMe)
+	mux.HandleFunc("GET /api/v1/auth/client", a.handleClientInfo)
 	mux.HandleFunc("POST /api/v1/auth/clients", a.handleCreateClient)
 	mux.HandleFunc("GET /api/v1/auth/clients", a.handleListClients)
 	mux.HandleFunc("DELETE /api/v1/auth/clients/{id}", a.handleRevokeClient)

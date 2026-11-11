@@ -106,7 +106,7 @@ async function request(path, options, allowRefresh = true) {
   if (!res.ok) {
     let message = data.error || "İstek tamamlanamadı.";
     if (res.status === 401) message = "Giriş gerekli veya oturum süresi doldu.";
-    if (res.status === 403) message = data.error || "Bu işlem için yetki yok.";
+    if (res.status === 403) message = data.error === "insufficient scope" ? "İstemci anahtarının bu işlem için izni yok. Tüm yetkili istemci anahtarını kullan." : (data.error || "Bu işlem için yetki yok.");
     if (res.status === 404) message = data.error || "Kayıt bulunamadı.";
     const err = new Error(message);
     err.status = res.status;

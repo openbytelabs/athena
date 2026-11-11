@@ -306,11 +306,26 @@ export function speakFallback(text) {
 export async function speakText(t) {
   if (!t) return;
   setPhase("speaking");
-  if (t.length > 1000) { speakFallback(t); setPhase("idle"); return; }
+  const accountMode = !!(main.token && main.url && main.clientId && main.clientSecret);
+  if (t.length > 1000) {
+    if (accountMode) {
+      setStatus("Metin sunucu sesi için çok uzun.");
+      setPhase("idle");
+      return;
+    }
+    speakFallback(t);
+    setPhase("idle");
+    return;
+  }
   try {
     const serverAudio = await mainSpeech(t);
     if (serverAudio) { await playBlob(serverAudio); return; }
   } catch {}
+  if (accountMode) {
+    setStatus("Sunucu sesi alınamadı. Ana sunucu bağlantısını kontrol et.");
+    setPhase("idle");
+    return;
+  }
   try {
     const res = await fetch("/api/speech", {
       method: "POST",

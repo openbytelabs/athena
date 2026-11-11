@@ -13,6 +13,8 @@ var webdist embed.FS
 //go:embed index.html
 var indexHTML []byte
 
+const webCSP = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' blob: http: https:; connect-src 'self' http: https: ws: wss:"
+
 func webContentType(name string) string {
 	ext := strings.ToLower(path.Ext(name))
 	switch ext {
@@ -72,7 +74,7 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Referrer-Policy", "no-referrer")
-		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://*.steamstatic.com https://*.epicgames.com; media-src 'self' blob:; connect-src 'self'")
+		w.Header().Set("Content-Security-Policy", webCSP)
 		_, _ = w.Write(b)
 		return
 	}
@@ -81,7 +83,7 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Referrer-Policy", "no-referrer")
-		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://*.steamstatic.com https://*.epicgames.com; media-src 'self' blob:; connect-src 'self'")
+		w.Header().Set("Content-Security-Policy", webCSP)
 		_, _ = w.Write(b)
 		return
 	}
@@ -93,6 +95,6 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("X-Frame-Options", "DENY")
 	w.Header().Set("Referrer-Policy", "no-referrer")
-	w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://*.steamstatic.com https://*.epicgames.com; media-src 'self' blob:; connect-src 'self'")
+	w.Header().Set("Content-Security-Policy", webCSP)
 	_, _ = w.Write(indexHTML)
 }

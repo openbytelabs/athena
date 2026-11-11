@@ -428,6 +428,14 @@ func (a *App) handleLogout(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
+func (a *App) handleClientInfo(w http.ResponseWriter, r *http.Request) {
+	client, ok := a.auth.RequireClient(w, r)
+	if !ok {
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"client": toClientView(client)})
+}
+
 func (a *App) handleMe(w http.ResponseWriter, r *http.Request) {
 	user, _, ok := a.auth.RequireUser(w, r)
 	if !ok {
