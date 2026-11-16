@@ -1,7 +1,6 @@
 import { reactive } from "vue";
 
 const DEFAULT_MAIN_URL = "https://athenaproxy.yigitkabak.tr";
-const LEGACY_MAIN_URL = "http://athenaproxy.yigitkabak.tr:7090";
 
 function readValue(key, fallback) {
   try {
@@ -20,12 +19,7 @@ function writeValue(key, value) {
 }
 
 function readMainURL() {
-  const stored = readValue("athena-main-url", DEFAULT_MAIN_URL);
-  if (stored === LEGACY_MAIN_URL || stored === LEGACY_MAIN_URL + "/") {
-    writeValue("athena-main-url", DEFAULT_MAIN_URL);
-    return DEFAULT_MAIN_URL;
-  }
-  return stored;
+  return readValue("athena-main-url", DEFAULT_MAIN_URL);
 }
 
 function readUser() {
@@ -394,6 +388,7 @@ export async function mainDeleteProvider(id) {
 }
 
 export async function mainTestProvider(id) {
+  main.providersBusy = true;
   main.providerError = "";
   main.providerNotice = "";
   try {
@@ -401,13 +396,15 @@ export async function mainTestProvider(id) {
       method: "POST",
       headers: authHeaders()
     });
+    await mainLoadProviders();
     if (data.ok) main.providerNotice = "Bağlantı çalışıyor.";
     else main.providerError = data.error || "Bağlantı kurulamadı.";
-    await mainLoadProviders();
     return !!data.ok;
   } catch (err) {
     main.providerError = err.message;
     return false;
+  } finally {
+    main.providersBusy = false;
   }
 }
 

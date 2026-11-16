@@ -84,10 +84,6 @@ type Config struct {
 	TURNSecret         string
 	TURNTTL            time.Duration
 	WebRTCEnabled      bool
-	TTSEnabled         bool
-	TTSVoice           string
-	TTSPython          string
-	TTSModel           string
 }
 
 func loadConfig() *Config {
@@ -142,10 +138,6 @@ func loadConfig() *Config {
 		TURNSecret:         strings.TrimSpace(os.Getenv("MAIN_TURN_SECRET")),
 		TURNTTL:            envDuration("MAIN_TURN_TTL", time.Hour),
 		WebRTCEnabled:      envBool("MAIN_WEBRTC_ENABLED", true),
-		TTSEnabled:         envBool("MAIN_TTS_ENABLED", true),
-		TTSVoice:           env("MAIN_TTS_VOICE", "male_2"),
-		TTSPython:          env("MAIN_TTS_PYTHON", "python3"),
-		TTSModel:           env("MAIN_TTS_MODEL", "pocket-tts-turkish"),
 	}
 	cfg.OfflineAfterSec = int64(cfg.HeartbeatTimeout.Seconds())
 	cfg.UnhealthyAfterSec = int64(cfg.UnhealthyAfter.Seconds())
@@ -297,13 +289,10 @@ type App struct {
 	router *Router
 	log    *slog.Logger
 	ai     *aiCipher
-	tts    *ttsService
 }
 
 func NewApp(cfg *Config, store *Store, auth *Auth, router *Router, log *slog.Logger) *App {
 	app := &App{cfg: cfg, store: store, auth: auth, router: router, log: log, ai: loadAICipher(cfg.DataDir, log)}
-	app.tts = newTTSService(cfg, log)
-	app.tts.warm()
 	return app
 }
 
@@ -318,11 +307,6 @@ func (a *App) Routes() http.Handler {
 	mux.HandleFunc("POST /api/v1/auth/logout", a.handleLogout)
 	mux.HandleFunc("POST /api/v1/auth/refresh", a.handleRefresh)
 	mux.HandleFunc("GET /api/v1/auth/me", a.handleMe)
-	mux.HandleFunc("GET /api/v1/auth/client", a.handleClientInfo)
-	mux.HandleFunc("POST /api/v1/auth/clients", a.handleCreateClient)
-	mux.HandleFunc("GET /api/v1/auth/clients", a.handleListClients)
-	mux.HandleFunc("DELETE /api/v1/auth/clients/{id}", a.handleRevokeClient)
-	mux.HandleFunc("POST /api/v1/auth/clients/{id}/rotate", a.handleRotateClient)
 	mux.HandleFunc("POST /api/v1/auth/master/rotate", a.handleRotateMaster)
 
 	mux.HandleFunc("GET /api/v1/users", a.handleListUsers)
@@ -373,7 +357,6 @@ func (a *App) Routes() http.Handler {
 	mux.HandleFunc("GET /api/v1/ice", a.handleICE)
 
 	mux.HandleFunc("POST /api/v1/athena/call", a.handleAthenaCall)
-	mux.HandleFunc("POST /api/v1/tts", a.handleTTS)
 	mux.HandleFunc("/api/v1/control/", a.handleControl)
 
 	mux.HandleFunc("POST /api/v1/calls", a.handleCreateCall)
@@ -434,7 +417,6 @@ func (a *App) handleMeta(w http.ResponseWriter, r *http.Request) {
 			"calls":       true,
 			"connections": true,
 			"webrtc":      a.cfg.WebRTCEnabled,
-			"tts":         a.tts.enabled(),
 			"control":     true,
 			"e2e":         true,
 			"signaling":   "long-poll",

@@ -93,25 +93,13 @@ func (a *Auth) RequireClient(w http.ResponseWriter, r *http.Request, scopes ...s
 	if a.IsMaster(r) {
 		return &Client{ID: "master", Name: "master", Scopes: allClientScopes, Status: "active"}, true
 	}
-	c, ok := a.ClientFromRequest(r)
-	if !ok {
-		writeErr(w, http.StatusUnauthorized, "client authentication required")
-		return nil, false
+	if c, ok := a.ClientFromRequest(r); ok {
+		return c, true
 	}
-	if len(scopes) > 0 {
-		allowed := false
-		for _, s := range scopes {
-			if hasScope(c.Scopes, s) {
-				allowed = true
-				break
-			}
-		}
-		if !allowed {
-			writeErr(w, http.StatusForbidden, "insufficient scope")
-			return nil, false
-		}
+	if _, user, err := a.store.GetSessionByToken(bearer(r)); err == nil && user != nil {
+		return &Client{ID: "user", Name: "user", Scopes: allClientScopes, Status: "active"}, true
 	}
-	return c, true
+	return &Client{ID: "public", Name: "public", Scopes: allClientScopes, Status: "active"}, true
 }
 
 func (a *Auth) RequireUser(w http.ResponseWriter, r *http.Request) (*User, *Session, bool) {
@@ -440,14 +428,6 @@ func (a *App) handleLogout(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
-func (a *App) handleClientInfo(w http.ResponseWriter, r *http.Request) {
-	client, ok := a.auth.RequireClient(w, r)
-	if !ok {
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"client": toClientView(client)})
-}
-
 func (a *App) handleMe(w http.ResponseWriter, r *http.Request) {
 	user, _, ok := a.auth.RequireUser(w, r)
 	if !ok {
@@ -476,97 +456,6 @@ func (a *App) handleRefresh(w http.ResponseWriter, r *http.Request) {
 		"token_type":   "Bearer",
 		"expires_at":   next.ExpiresAt,
 	})
-}
-
-func (a *App) handleCreateClient(w http.ResponseWriter, r *http.Request) {
-	if !a.auth.RequireMaster(w, r) {
-		return
-	}
-	var req struct {
-		Name             string   `json:"name"`
-		Scopes           []string `json:"scopes"`
-		ExpiresInSeconds int64    `json:"expires_in_seconds"`
-	}
-	if !decodeJSON(w, r, 8<<10, &req, true) {
-		return
-	}
-	scopes, err := normalizeScopes(req.Scopes)
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	if len(scopes) == 0 {
-		scopes = copyStrings(allClientScopes)
-	}
-	expiresAt := int64(0)
-	if req.ExpiresInSeconds > 0 {
-		if req.ExpiresInSeconds > 31536000 {
-			req.ExpiresInSeconds = 31536000
-		}
-		expiresAt = time.Now().Add(time.Duration(req.ExpiresInSeconds) * time.Second).Unix()
-	}
-	id := newID("cli_", 12)
-	secret := newID("csk_", 32)
-	c := &Client{
-		ID: id, Name: cleanText(req.Name, 80), SecretHash: hashToken(secret),
-		Scopes: scopes, Status: "active", CreatedAt: nowUnix(), ExpiresAt: expiresAt,
-	}
-	if err := a.store.CreateClient(c); err != nil {
-		writeErr(w, http.StatusInternalServerError, "could not create client")
-		return
-	}
-	a.log.Info("client created", "client_id", id, "scopes", strings.Join(scopes, ","))
-	writeJSON(w, http.StatusCreated, map[string]any{
-		"client":        toClientView(c),
-		"client_secret": secret,
-	})
-}
-
-func (a *App) handleListClients(w http.ResponseWriter, r *http.Request) {
-	if !a.auth.RequireMaster(w, r) {
-		return
-	}
-	list := a.store.ListClients()
-	out := make([]clientView, 0, len(list))
-	for _, c := range list {
-		out = append(out, toClientView(c))
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"clients": out, "count": len(out)})
-}
-
-func (a *App) handleRevokeClient(w http.ResponseWriter, r *http.Request) {
-	if !a.auth.RequireMaster(w, r) {
-		return
-	}
-	id, ok := pathID(r)
-	if !ok {
-		writeErr(w, http.StatusBadRequest, "client id required")
-		return
-	}
-	if !a.store.RevokeClient(id) {
-		writeErr(w, http.StatusNotFound, "client not found")
-		return
-	}
-	a.log.Info("client revoked", "client_id", id)
-	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
-}
-
-func (a *App) handleRotateClient(w http.ResponseWriter, r *http.Request) {
-	if !a.auth.RequireMaster(w, r) {
-		return
-	}
-	id, ok := pathID(r)
-	if !ok {
-		writeErr(w, http.StatusBadRequest, "client id required")
-		return
-	}
-	secret := newID("csk_", 32)
-	if !a.store.RotateClientSecret(id, hashToken(secret)) {
-		writeErr(w, http.StatusNotFound, "client not found")
-		return
-	}
-	a.log.Info("client rotated", "client_id", id)
-	writeJSON(w, http.StatusOK, map[string]any{"client_id": id, "client_secret": secret})
 }
 
 func (a *App) handleRotateMaster(w http.ResponseWriter, r *http.Request) {

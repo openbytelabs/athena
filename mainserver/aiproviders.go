@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
@@ -479,7 +480,7 @@ func (a *App) handleAIProviderTest(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
 	defer cancel()
-	err := testAIProvider(ctx, p.Type, p.BaseURL, a.ai.open(p.KeyEnc))
+	err := testAIProvider(ctx, p.Type, p.BaseURL, a.ai.open(p.KeyEnc), p.Model)
 	p.LastTestAt = nowUnix()
 	p.LastTestOK = err == nil
 	p.LastError = ""
@@ -522,20 +523,57 @@ func (a *App) handleAIProviderActivate(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"active_id": a.store.GetUser(user.ID).AIProviderID})
 }
 
-func testAIProvider(ctx context.Context, ptype, base, key string) error {
+func aiProviderBaseCandidates(ptype, base string) []string {
 	base = strings.TrimSuffix(strings.TrimSpace(base), "/")
 	if base == "" {
 		base = defaultAIBase(ptype)
 	}
-	endpoint := base + "/models"
-	if ptype == "anthropic" {
-		endpoint = base + "/v1/models"
+	out := []string{base}
+	if ptype != "anthropic" {
+		rest := strings.TrimPrefix(strings.TrimPrefix(base, "https://"), "http://")
+		if !strings.Contains(rest, "/") {
+			out = append(out, base+"/v1")
+		}
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	return out
+}
+
+func aiProviderStatusError(label string, resp *http.Response, body []byte) error {
+	text := strings.TrimSpace(string(body))
+	if len(text) > 240 {
+		text = text[:240]
+	}
+	if text == "" {
+		return fmt.Errorf("%s: %d", label, resp.StatusCode)
+	}
+	return fmt.Errorf("%s: %d %s", label, resp.StatusCode, text)
+}
+
+func aiProviderAuthFailed(err error) bool {
+	var authErr *aiProviderAuthError
+	return errors.As(err, &authErr)
+}
+
+type aiProviderAuthError struct {
+	msg string
+}
+
+func (e *aiProviderAuthError) Error() string {
+	return e.msg
+}
+
+func aiProviderModelsURL(ptype, base string) string {
+	if ptype == "anthropic" {
+		return base + "/v1/models"
+	}
+	return base + "/models"
+}
+
+func probeAIProviderModels(ctx context.Context, client *http.Client, ptype, base, key string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, aiProviderModelsURL(ptype, base), nil)
 	if err != nil {
 		return err
 	}
-	key = strings.TrimSpace(key)
 	if ptype == "anthropic" {
 		if key != "" {
 			req.Header.Set("x-api-key", key)
@@ -544,7 +582,6 @@ func testAIProvider(ctx context.Context, ptype, base, key string) error {
 	} else if key != "" {
 		req.Header.Set("Authorization", "Bearer "+key)
 	}
-	client := &http.Client{Timeout: 20 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
 		return err
@@ -552,23 +589,103 @@ func testAIProvider(ctx context.Context, ptype, base, key string) error {
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<10))
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		return fmt.Errorf("api anahtari gecersiz")
-	}
-	if resp.StatusCode == http.StatusNotFound {
-		return fmt.Errorf("adres bulunamadi")
+		return &aiProviderAuthError{msg: "api anahtari gecersiz"}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("saglayici %d dondurdu", resp.StatusCode)
+		return aiProviderStatusError("model listesi", resp, body)
 	}
 	var probe map[string]any
 	if json.Unmarshal(body, &probe) == nil {
 		if _, ok := probe["data"]; !ok {
 			if _, ok := probe["models"]; !ok {
-				return fmt.Errorf("beklenmeyen yanit")
+				if _, ok := probe["object"]; !ok {
+					return aiProviderStatusError("model listesi", resp, body)
+				}
 			}
 		}
 	}
 	return nil
+}
+
+func probeAIProviderChat(ctx context.Context, client *http.Client, ptype, base, key, model string) error {
+	if strings.TrimSpace(model) == "" {
+		return fmt.Errorf("model tanimi yok")
+	}
+	endpoint := base + "/chat/completions"
+	payload := map[string]any{
+		"model":    model,
+		"messages": []map[string]string{{"role": "user", "content": "ping"}},
+	}
+	if ptype == "anthropic" {
+		endpoint = base + "/v1/messages"
+		payload = map[string]any{
+			"model":      model,
+			"max_tokens": 16,
+			"messages":   []map[string]string{{"role": "user", "content": "ping"}},
+		}
+	}
+	raw, _ := json.Marshal(payload)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(raw))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if ptype == "anthropic" {
+		if key != "" {
+			req.Header.Set("x-api-key", key)
+		}
+		req.Header.Set("anthropic-version", "2023-06-01")
+	} else if key != "" {
+		req.Header.Set("Authorization", "Bearer "+key)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<10))
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return &aiProviderAuthError{msg: "api anahtari gecersiz"}
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return aiProviderStatusError("chat denemesi", resp, body)
+	}
+	return nil
+}
+
+func testAIProvider(ctx context.Context, ptype, base, key, model string) error {
+	base = strings.TrimSuffix(strings.TrimSpace(base), "/")
+	if base == "" {
+		base = defaultAIBase(ptype)
+	}
+	key = strings.TrimSpace(key)
+	client := &http.Client{Timeout: 25 * time.Second}
+	candidates := aiProviderBaseCandidates(ptype, base)
+	var lastErr error
+	for _, candidate := range candidates {
+		err := probeAIProviderModels(ctx, client, ptype, candidate, key)
+		if err == nil {
+			return nil
+		}
+		if aiProviderAuthFailed(err) {
+			return err
+		}
+		lastErr = err
+	}
+	for _, candidate := range candidates {
+		err := probeAIProviderChat(ctx, client, ptype, candidate, key, model)
+		if err == nil {
+			return nil
+		}
+		if aiProviderAuthFailed(err) {
+			return err
+		}
+		lastErr = err
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("saglayici erisilemedi")
+	}
+	return lastErr
 }
 
 func (a *App) chatProviderFor(user *User, model string) *AIProvider {
@@ -599,10 +716,6 @@ func (a *App) directChatWith(ctx context.Context, p *AIProvider, system, message
 	if p == nil {
 		return "", errors.New("provider required")
 	}
-	base := strings.TrimSuffix(strings.TrimSpace(p.BaseURL), "/")
-	if base == "" {
-		base = defaultAIBase(p.Type)
-	}
 	model := strings.TrimSpace(p.Model)
 	if model == "" {
 		return "", errors.New("provider model required")
@@ -618,89 +731,105 @@ func (a *App) directChatWith(ctx context.Context, p *AIProvider, system, message
 	if strings.TrimSpace(system) == "" {
 		system = directChatSystem
 	}
-	endpoint := base + "/chat/completions"
-	body := map[string]any{
-		"model":       model,
-		"temperature": 0.4,
-		"messages": []map[string]string{
-			{"role": "system", "content": system},
-			{"role": "user", "content": message},
-		},
-	}
-	if p.Type == "anthropic" {
-		endpoint = base + "/v1/messages"
-		body = map[string]any{
-			"model":      model,
-			"max_tokens": 1024,
-			"system":     system,
-			"messages":   []map[string]string{{"role": "user", "content": message}},
-		}
-	}
-	raw, err := json.Marshal(body)
-	if err != nil {
-		return "", err
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(string(raw)))
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	if p.Type == "anthropic" {
-		req.Header.Set("x-api-key", key)
-		req.Header.Set("anthropic-version", "2023-06-01")
-	} else if key != "" {
-		req.Header.Set("Authorization", "Bearer "+key)
-	}
 	client := &http.Client{Timeout: 90 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-	payload, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		var e struct {
-			Error struct {
-				Message string `json:"message"`
-			} `json:"error"`
+	var lastErr error
+	for _, base := range aiProviderBaseCandidates(p.Type, strings.TrimSpace(p.BaseURL)) {
+		endpoint := base + "/chat/completions"
+		body := map[string]any{
+			"model":       model,
+			"temperature": 0.4,
+			"messages": []map[string]string{
+				{"role": "system", "content": system},
+				{"role": "user", "content": message},
+			},
 		}
-		if json.Unmarshal(payload, &e) == nil && e.Error.Message != "" {
-			return "", fmt.Errorf("provider %d: %s", resp.StatusCode, cleanText(e.Error.Message, 200))
+		if p.Type == "anthropic" {
+			endpoint = base + "/v1/messages"
+			body = map[string]any{
+				"model":      model,
+				"max_tokens": 1024,
+				"system":     system,
+				"messages":   []map[string]string{{"role": "user", "content": message}},
+			}
 		}
-		return "", fmt.Errorf("provider %d", resp.StatusCode)
-	}
-	if p.Type == "anthropic" {
+		raw, err := json.Marshal(body)
+		if err != nil {
+			return "", err
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(string(raw)))
+		if err != nil {
+			return "", err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if p.Type == "anthropic" {
+			req.Header.Set("x-api-key", key)
+			req.Header.Set("anthropic-version", "2023-06-01")
+		} else if key != "" {
+			req.Header.Set("Authorization", "Bearer "+key)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		payload, readErr := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+		resp.Body.Close()
+		if readErr != nil {
+			lastErr = readErr
+			continue
+		}
+		if resp.StatusCode == http.StatusNotFound && len(aiProviderBaseCandidates(p.Type, base)) > 1 {
+			lastErr = fmt.Errorf("provider %d", resp.StatusCode)
+			continue
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			var e struct {
+				Error struct {
+					Message string `json:"message"`
+				} `json:"error"`
+			}
+			if json.Unmarshal(payload, &e) == nil && e.Error.Message != "" {
+				return "", fmt.Errorf("provider %d: %s", resp.StatusCode, cleanText(e.Error.Message, 200))
+			}
+			return "", fmt.Errorf("provider %d", resp.StatusCode)
+		}
+		if p.Type == "anthropic" {
+			var out struct {
+				Content []struct {
+					Type string `json:"type"`
+					Text string `json:"text"`
+				} `json:"content"`
+			}
+			if err := json.Unmarshal(payload, &out); err != nil {
+				return "", err
+			}
+			var parts []string
+			for _, item := range out.Content {
+				if item.Type == "text" && strings.TrimSpace(item.Text) != "" {
+					parts = append(parts, strings.TrimSpace(item.Text))
+				}
+			}
+			return strings.TrimSpace(strings.Join(parts, "\n")), nil
+		}
 		var out struct {
-			Content []struct {
-				Type string `json:"type"`
-				Text string `json:"text"`
-			} `json:"content"`
+			Choices []struct {
+				Message struct {
+					Content string `json:"content"`
+				} `json:"message"`
+			} `json:"choices"`
 		}
 		if err := json.Unmarshal(payload, &out); err != nil {
 			return "", err
 		}
-		var parts []string
-		for _, item := range out.Content {
-			if item.Type == "text" && strings.TrimSpace(item.Text) != "" {
-				parts = append(parts, strings.TrimSpace(item.Text))
-			}
+		if len(out.Choices) == 0 {
+			return "", errors.New("empty provider response")
 		}
-		return strings.TrimSpace(strings.Join(parts, "\n")), nil
+		return strings.TrimSpace(out.Choices[0].Message.Content), nil
 	}
-	var out struct {
-		Choices []struct {
-			Message struct {
-				Content string `json:"content"`
-			} `json:"message"`
-		} `json:"choices"`
+	if lastErr == nil {
+		lastErr = errors.New("provider unavailable")
 	}
-	if err := json.Unmarshal(payload, &out); err != nil {
-		return "", err
-	}
-	if len(out.Choices) == 0 {
-		return "", errors.New("empty provider response")
-	}
-	return strings.TrimSpace(out.Choices[0].Message.Content), nil
+	return "", lastErr
 }
 
 func (a *App) chatProviderPayload(p *AIProvider) map[string]any {
@@ -744,62 +873,70 @@ func (a *App) handleAIProviderModels(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) fetchAIProviderModels(ctx context.Context, p *AIProvider) ([]string, error) {
-	base := strings.TrimSuffix(strings.TrimSpace(p.BaseURL), "/")
-	if base == "" {
-		base = defaultAIBase(p.Type)
-	}
-	endpoint := base + "/models"
-	if p.Type == "anthropic" {
-		endpoint = base + "/v1/models"
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		return nil, err
-	}
 	key := ""
 	if a.ai != nil {
 		key = strings.TrimSpace(a.ai.open(p.KeyEnc))
 	}
-	if p.Type == "anthropic" {
-		req.Header.Set("x-api-key", key)
-		req.Header.Set("anthropic-version", "2023-06-01")
-	} else if key != "" {
-		req.Header.Set("Authorization", "Bearer "+key)
-	}
 	client := &http.Client{Timeout: 20 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 512<<10))
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("saglayici %d dondurdu", resp.StatusCode)
-	}
-	var out struct {
-		Data []struct {
-			ID string `json:"id"`
-		} `json:"data"`
-		Models []struct {
-			ID string `json:"id"`
-		} `json:"models"`
-	}
-	if err := json.Unmarshal(body, &out); err != nil {
-		return nil, fmt.Errorf("beklenmeyen yanit")
-	}
-	seen := map[string]bool{}
-	models := make([]string, 0, len(out.Data)+len(out.Models))
-	for _, item := range append(out.Data, out.Models...) {
-		name := strings.TrimSpace(item.ID)
-		if name == "" || seen[name] {
+	var lastErr error
+	for _, base := range aiProviderBaseCandidates(p.Type, strings.TrimSpace(p.BaseURL)) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, aiProviderModelsURL(p.Type, base), nil)
+		if err != nil {
+			return nil, err
+		}
+		if p.Type == "anthropic" {
+			req.Header.Set("x-api-key", key)
+			req.Header.Set("anthropic-version", "2023-06-01")
+		} else if key != "" {
+			req.Header.Set("Authorization", "Bearer "+key)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			lastErr = err
 			continue
 		}
-		seen[name] = true
-		models = append(models, name)
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 512<<10))
+		resp.Body.Close()
+		if readErr != nil {
+			lastErr = readErr
+			continue
+		}
+		if resp.StatusCode == http.StatusNotFound && len(aiProviderBaseCandidates(p.Type, base)) > 1 {
+			lastErr = fmt.Errorf("saglayici %d dondurdu", resp.StatusCode)
+			continue
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return nil, fmt.Errorf("saglayici %d dondurdu", resp.StatusCode)
+		}
+		var out struct {
+			Data []struct {
+				ID string `json:"id"`
+			} `json:"data"`
+			Models []struct {
+				ID string `json:"id"`
+			} `json:"models"`
+		}
+		if err := json.Unmarshal(body, &out); err != nil {
+			return nil, fmt.Errorf("beklenmeyen yanit")
+		}
+		seen := map[string]bool{}
+		models := make([]string, 0, len(out.Data)+len(out.Models))
+		for _, item := range append(out.Data, out.Models...) {
+			name := strings.TrimSpace(item.ID)
+			if name == "" || seen[name] {
+				continue
+			}
+			seen[name] = true
+			models = append(models, name)
+		}
+		if len(models) == 0 {
+			return nil, fmt.Errorf("model listesi bos")
+		}
+		sort.Strings(models)
+		return models, nil
 	}
-	if len(models) == 0 {
-		return nil, fmt.Errorf("model listesi bos")
+	if lastErr == nil {
+		lastErr = fmt.Errorf("saglayici erisilemedi")
 	}
-	sort.Strings(models)
-	return models, nil
+	return nil, lastErr
 }

@@ -206,6 +206,7 @@ button:disabled { cursor: default; opacity: 0.5; }
 .caption { width: min(640px, 100%); text-align: center; }
 .caption-window { max-height: 4.5em; overflow: hidden; }
 .caption-text { margin: 0; color: var(--text); font-size: 16px; line-height: 1.5; }
+.msg.live { border-style: dashed; color: var(--muted); }
 .home-dock-inner { display: flex; flex-direction: column; align-items: stretch; gap: 10px; width: 100%; }
 .panel { width: 100%; max-width: 860px; margin: 0 auto; padding: 64px 24px 40px; overflow-y: auto; height: 100%; }
 .panel-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 18px; flex-wrap: wrap; }

@@ -37,7 +37,7 @@ func (a *App) handleAthenaCall(w http.ResponseWriter, r *http.Request) {
 	if source == "" {
 		source = "web"
 	}
-	call, err := a.createAthenaCall(r.Context(), user.ID, message, source)
+	call, err := a.createAthenaCall(r.Context(), user.ID, message, source, "")
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "could not create call")
 		return
@@ -49,7 +49,7 @@ func (a *App) handleAthenaCall(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (a *App) createAthenaCall(ctx context.Context, userID, message, source string) (*Call, error) {
+func (a *App) createAthenaCall(ctx context.Context, userID, message, source, taskID string) (*Call, error) {
 	message = cleanText(message, 500)
 	if message == "" {
 		message = athenaCallGreeting
@@ -58,17 +58,21 @@ func (a *App) createAthenaCall(ctx context.Context, userID, message, source stri
 	if source == "" {
 		source = "web"
 	}
+	metadata := map[string]string{
+		"mode":      "athena",
+		"from_name": "Athena",
+		"message":   message,
+		"source":    source,
+	}
+	if taskID = cleanText(taskID, 96); taskID != "" {
+		metadata["task_id"] = taskID
+	}
 	call := &Call{
 		ID: newID("call_", 12), FromUserID: userID, ToUserID: userID,
 		State: "ringing", NodeID: a.store.SelfServerID(), Transport: "poll",
 		Encryption: CallEncryption{Mode: "webrtc", Algorithm: "DTLS-SRTP"},
-		Metadata: map[string]string{
-			"mode":      "athena",
-			"from_name": "Athena",
-			"message":   message,
-			"source":    source,
-		},
-		CreatedAt: nowUnix(), UpdatedAt: nowUnix(), ExpiresAt: nowUnix() + 120,
+		Metadata:   metadata,
+		CreatedAt:  nowUnix(), UpdatedAt: nowUnix(), ExpiresAt: nowUnix() + 120,
 	}
 	if err := a.store.CreateCall(call); err != nil {
 		return nil, err

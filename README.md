@@ -37,12 +37,7 @@ Varsayılan dağıtım, kendi penceresinde çalışan **Electron tabanlı masaü
 ```text
 athena/
 ├── app/                  # Derleme ve geliştirme aracı (go run ./app ...)
-├── builds/               # Derleme çıktıları
-│   ├── macos/            # macOS Electron DMG dosyaları
-│   ├── linux/            # Linux Electron paketleri
-│   ├── windows/          # Windows Electron çıktıları
-│   ├── light/            # Hafif sürüm çıktıları
-│   └── assets/           # Oluşturulan ikonlar
+├── builds/               # Yerel derleme çıktıları (Git'e eklenmez)
 ├── backend/
 │   ├── src/              # Go arka uç, API ve gömülü arayüz
 │   ├── linux/            # Linux uyumluluk katmanı
@@ -50,8 +45,12 @@ athena/
 ├── mainserver/           # Bağımsız Go Main Server (ağ geçidi ve düğüm)
 ├── frontend/             # Vue 3 arayüzü
 ├── electron/             # Electron masaüstü kabuğu
+├── iosapp/Athena/        # Swift tabanlı iOS istemcisi
+├── voices/               # Athena ses modeli ve örnekleri
 └── frontend/athena-logo.png  # Uygulama logosu; ikonlar buradan üretilir
 ```
+
+`voices/` içindeki ses modeli dosyaları runtime'da kullanılır ve GitLab deposunda tutulur. Build çıktıları ve iOS için platforma özel derleme bağımlılıkları depoya eklenmez. iOS ses modeli yönergeleri [`iosapp/Athena/ModelUpload/README.md`](iosapp/Athena/ModelUpload/README.md) dosyasındadır.
 
 ## Gereksinimler
 
@@ -196,16 +195,7 @@ MAIN_RATE_LIMIT, MAIN_AUTH_RATE_LIMIT, MAIN_NODE_RATE_LIMIT
 MAIN_ALLOWED_ORIGINS
 ```
 
-Athena için sınırlı bir istemci anahtarı oluştur:
-
-```bash
-curl -X POST http://127.0.0.1:7090/api/v1/auth/clients \
-  -H "X-Main-Master: $MAIN_MASTER_KEY" \
-  -H 'Content-Type: application/json' \
-  -d '{"name":"athena","scopes":["auth","users","search","chat","calls","connections","servers"]}'
-```
-
-Dönen `client.id` ve `client_secret` değerlerini aşağıdaki ortam değişkenlerine yaz. İstemci anahtarı master anahtarından ayrıdır ve yalnızca verilen kapsamlarla çalışır.
+Athena uygulamaları artık istemci anahtarı olmadan çalışır: kullanıcı e-posta/şifreyle giriş yapar ve istekler kullanıcı token'ı ile gider.
 
 Athena arka ucunu Main Server'a bağlamak için:
 
@@ -255,11 +245,7 @@ docker compose exec mainserver cat /data/master.key
 docker compose exec mainserver cat /data/enrollment.key
 ```
 
-Master anahtarını yalnızca yönetici işlemlerinde kullan. Athena için sınırlı bir istemci anahtarı oluştur:
-
-```bash
-docker compose exec mainserver sh -c 'curl -s -X POST "http://127.0.0.1:${MAIN_PORT}/api/v1/auth/clients" -H "X-Main-Master: $(cat /data/master.key)" -H "Content-Type: application/json" -d "{\"name\":\"athena\",\"scopes\":[\"auth\",\"users\",\"search\",\"chat\",\"calls\",\"connections\",\"servers\"]}"'
-```
+Master anahtarını yalnızca yönetici işlemlerinde kullan.
 
 Uzak makinelerden erişim için `.env` içindeki `MAIN_PUBLIC_ADDRESS` değeri `athenaproxy.yigitkabak.tr` olarak ayarlıdır. Bu kurulumda TLS yoktur; adres `http://athenaproxy.yigitkabak.tr:7090` şeklindedir. HTTPS istersen ters vekil ekleyip `MAIN_TRUST_PROXY=true` yap.
 
@@ -293,7 +279,7 @@ MAIN_TURN_TTL=1h
 49160-49200/udp
 ```
 
-iOS istemcisi için uç noktalar, akış ve Swift örnekleri: [`mainserver/CALLS.md`](mainserver/CALLS.md).
+iOS istemcisinin kaynak kodu `iosapp/Athena/` dizinindedir. Model ağırlıkları ve ses örnekleri kaynak depoya eklenmez; yükleme yönergeleri [`iosapp/Athena/ModelUpload/README.md`](iosapp/Athena/ModelUpload/README.md) dosyasındadır.
 
 | Uç nokta | İş |
 |---|---|
@@ -310,9 +296,8 @@ iOS istemcisi için uç noktalar, akış ve Swift örnekleri: [`mainserver/CALLS
 Frontend'de **Ayarlar > Hesap** bölümünü aç ve sırasıyla:
 
 1. Ana sunucu adresi: `http://athenaproxy.yigitkabak.tr:7090`
-2. İstemci kimliği ve istemci anahtarı: yukarıdaki istemci oluşturma komutunun döndürdüğü `client.id` ve `client_secret`
-3. **Kaydet**
-4. **Hesap oluştur** veya **Giriş yap**
+2. **Kaydet**
+3. **Hesap oluştur** veya **Giriş yap**
 
 Giriş yapılmadan **Çağrı** düğmesi hesap ekranını açar; sesli arama başlatılamaz. Giriş yapıldıktan sonra:
 
@@ -362,15 +347,6 @@ sudo ufw allow 3478/udp
 sudo ufw allow 49160:49200/udp
 sudo ufw reload
 ```
-
-Frontend için istemci anahtarı oluştur:
-
-```bash
-cd athena/mainserver
-docker compose exec mainserver sh -c 'curl -s -X POST "http://127.0.0.1:${MAIN_PORT}/api/v1/auth/clients" -H "X-Main-Master: $(cat /data/master.key)" -H "Content-Type: application/json" -d "{\"name\":\"athena-web\",\"scopes\":[\"auth\",\"users\",\"search\",\"chat\",\"calls\",\"connections\",\"servers\"]}"'
-```
-
-Dönen `client.id` ve `client_secret` değerlerini Athena arayüzünde **Ayarlar > Hesap** bölümüne gir. Master anahtarını buraya girme.
 
 Athena arka ucunun aynı Main Server'a bağlanması için:
 

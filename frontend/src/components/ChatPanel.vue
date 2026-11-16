@@ -1,7 +1,8 @@
 <template>
 <div class="home-dock-inner">
-<div class="log" ref="logEl" v-if="store.messages.length">
+<div class="log" ref="logEl" v-if="store.messages.length || liveCaption">
 <div v-for="m in store.messages" :key="m.id" class="msg" :class="m.role === 'user' ? 'user' : 'athena'">{{ m.text }}</div>
+<div v-if="liveCaption" class="msg athena live">{{ liveCaption }}</div>
 </div>
 <div v-if="showMailReopen || showDescReopen" class="row">
 <button v-if="showMailReopen" class="tbtn" @click="reopenMail"><i class="fa-solid fa-envelope"></i> Mail kutusunu aç</button>
@@ -56,6 +57,13 @@ const showDescReopen = computed(() => {
   const d = store.descModal;
   return !!(d && d.session === store.session && !d.open);
 });
+const liveCaption = computed(() => {
+  const cap = (store.caption || "").trim();
+  if (!cap) return "";
+  const last = store.messages[store.messages.length - 1];
+  if (last && last.text && cap.slice(0, 40) === last.text.slice(0, 40)) return "";
+  return cap;
+});
 function setMode(m) { saveKeys({ ATHENA_ACCESS_MODE: m }); }
 function cycleMode() {
   const order = ["limited", "approval", "full"];
@@ -106,11 +114,14 @@ function onFile(e) {
   };
   r.readAsText(f);
 }
-watch(() => store.messages.length, async () => {
+async function scrollLogToEnd() {
   await nextTick();
   if (logEl.value) logEl.value.scrollTop = logEl.value.scrollHeight;
   try {
     if (composerEl.value) composerEl.value.scrollIntoView({ block: "nearest" });
   } catch {}
-});
+}
+watch(() => store.messages.length, scrollLogToEnd);
+watch(() => store.messages.map((m) => m.text).join(""), scrollLogToEnd);
+watch(() => store.caption, scrollLogToEnd);
 </script>

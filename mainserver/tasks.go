@@ -12,7 +12,7 @@ import (
 	"time"
 )
 
-const taskChatSystem = "Sen Athena'sin. Kullaniciya sesli olarak okunacak tek bir durum bilgilendirmesi uret. En fazla iki cumle kullan. Markdown, liste, emoji veya kod blogu kullanma. Sadece konusulacak metni yaz."
+const taskChatSystem = "Sen Athena'sin. Kullaniciya sesli olarak okunacak tek bir durum bilgilendirmesi uret. En fazla iki cumle kullan. Kullanicinin yazdigi gorev komutunu harfi harfine okuma; isterseki bilgilendirme yap. Markdown, liste, emoji veya kod blogu kullanma. Sadece konusulacak metni yaz."
 
 type Task struct {
 	ID        string `json:"id"`
@@ -341,7 +341,7 @@ func (a *App) fireTask(task *Task) {
 	text := a.resolveTaskText(task, user)
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
-	call, err := a.createAthenaCall(ctx, task.UserID, text, "schedule")
+	call, err := a.createAthenaCall(ctx, task.UserID, text, "schedule", task.ID)
 	if err != nil {
 		task.State = "failed"
 		task.LastError = cleanText(err.Error(), 200)
@@ -374,9 +374,10 @@ func (a *App) resolveTaskText(task *Task, user *User) string {
 	if prompt == "" {
 		prompt = "Kullaniciya kisa bir durum bilgilendirmesi yap."
 	}
+	instruction := "Kullanici sana su gorevi verdi: \"" + prompt + "\". Bu gorev metnini harfi harfine tekrarlama; gorevi yerine getirmek icin gerekiyorsa guncel bilgiye bak ve sesli okunmaya uygun, en fazla iki cumlelik dogal bir bilgilendirme uret."
 	provider := a.chatProviderFor(user, task.Model)
 	payload := map[string]any{
-		"message":           prompt,
+		"message":           instruction,
 		"session":           "task-" + task.ID,
 		"model":             cleanText(task.Model, 120),
 		"user_id":           user.ID,
@@ -387,7 +388,9 @@ func (a *App) resolveTaskText(task *Task, user *User) string {
 		payload["provider"] = a.chatProviderPayload(provider)
 		payload["account_provider"] = provider.ID
 	}
-	if result, err := a.router.routeAndExecute(context.Background(), RouteRequest{Service: "chat"}, payload, user.ID, task.ClientID); err == nil && result != nil {
+	rctx, rcancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer rcancel()
+	if result, err := a.router.routeAndExecute(rctx, RouteRequest{Service: "chat"}, payload, user.ID, task.ClientID); err == nil && result != nil {
 		if out, ok := result.Result.(map[string]any); ok {
 			if reply, ok := out["reply"].(string); ok && strings.TrimSpace(reply) != "" {
 				return cleanText(reply, 500)
@@ -397,13 +400,13 @@ func (a *App) resolveTaskText(task *Task, user *User) string {
 	if provider != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 		defer cancel()
-		if reply, err := a.directChatWith(ctx, provider, taskChatSystem, prompt); err == nil && strings.TrimSpace(reply) != "" {
+		if reply, err := a.directChatWith(ctx, provider, taskChatSystem, instruction); err == nil && strings.TrimSpace(reply) != "" {
 			return cleanText(reply, 500)
 		} else if err != nil {
 			a.log.Warn("task direct chat failed", "task_id", task.ID, "err", err)
 		}
 	}
-	return cleanText(prompt, 300)
+	return "Hatırlatman için aradım. " + cleanText(prompt, 240)
 }
 
 func taskConfirmationText(task *Task) string {

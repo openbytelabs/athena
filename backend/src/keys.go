@@ -28,6 +28,9 @@ var ManagedKeys = []KeyMeta{
 	{Name: "ATHENA_CHAT_API_KEY", Label: "Sohbet API anahtarı", Group: "Yapay Zeka", Secret: true},
 	{Name: "ATHENA_CHAT_BASE_URL", Label: "Sohbet adresi", Group: "Yapay Zeka"},
 	{Name: "ATHENA_CHAT_MODEL", Label: "Sohbet modeli", Group: "Yapay Zeka"},
+	{Name: "OPENCODE_API_KEY", Label: "OpenCode API anahtarı", Group: "Yapay Zeka", Secret: true},
+	{Name: "OPENCODE_BASE_URL", Label: "OpenCode adresi", Group: "Yapay Zeka"},
+	{Name: "OPENCODE_MODEL", Label: "OpenCode modeli", Group: "Yapay Zeka"},
 	{Name: "ATHENA_ROUTER_MODEL", Label: "Yönlendirici model", Group: "Yapay Zeka"},
 	{Name: "ATHENA_MODEL", Label: "Yedek model", Group: "Yapay Zeka"},
 	{Name: "ATHENA_WHISPER_MODEL", Label: "Ses tanıma modeli", Group: "Ses"},
@@ -74,6 +77,12 @@ func cfgValue(cfg *Config, name string) string {
 		return cfg.RouterModel
 	case "ATHENA_MODEL":
 		return cfg.Model
+	case "OPENCODE_API_KEY":
+		return cfg.OpenCodeAPIKey
+	case "OPENCODE_BASE_URL":
+		return cfg.OpenCodeBaseURL
+	case "OPENCODE_MODEL":
+		return cfg.OpenCodeModel
 	case "ATHENA_WHISPER_MODEL":
 		return cfg.WhisperModel
 	case "ATHENA_TTS_VOICE":
@@ -224,6 +233,16 @@ func applyKeyToConfig(cfg *Config, name, value string) {
 		if value != "" {
 			cfg.Model = value
 		}
+	case "OPENCODE_API_KEY":
+		cfg.OpenCodeAPIKey = value
+	case "OPENCODE_BASE_URL":
+		if value != "" {
+			cfg.OpenCodeBaseURL = strings.TrimSuffix(value, "/")
+		}
+	case "OPENCODE_MODEL":
+		if value != "" {
+			cfg.OpenCodeModel = value
+		}
 	case "ATHENA_WHISPER_MODEL":
 		if value != "" {
 			cfg.WhisperModel = value
@@ -346,7 +365,7 @@ func (s *Server) handleConfigKeys(w http.ResponseWriter, r *http.Request) {
 				restart = true
 			}
 			switch name {
-			case "ATHENA_CHAT_API_KEY", "ATHENA_CHAT_BASE_URL", "ATHENA_CHAT_MODEL", "GROQ_API_KEY", "GROQ_BASE_URL", "ATHENA_MODEL":
+			case "ATHENA_CHAT_API_KEY", "ATHENA_CHAT_BASE_URL", "ATHENA_CHAT_MODEL", "GROQ_API_KEY", "GROQ_BASE_URL", "ATHENA_MODEL", "OPENCODE_API_KEY", "OPENCODE_BASE_URL", "OPENCODE_MODEL":
 				chatChanged = true
 			}
 		}

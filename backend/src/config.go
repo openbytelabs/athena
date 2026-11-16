@@ -21,6 +21,9 @@ type Config struct {
 	ChatModel          string
 	Model              string
 	RouterModel        string
+	OpenCodeAPIKey     string
+	OpenCodeBaseURL    string
+	OpenCodeModel      string
 	Port               string
 	Bind               string
 	BindLocked         bool
@@ -79,6 +82,9 @@ func LoadConfig() *Config {
 		ChatModel:          getenv("ATHENA_CHAT_MODEL", "openai"),
 		RouterModel:        getenv("ATHENA_ROUTER_MODEL", "openai"),
 		Model:              getenv("ATHENA_MODEL", ""),
+		OpenCodeAPIKey:     strings.TrimSpace(os.Getenv("OPENCODE_API_KEY")),
+		OpenCodeBaseURL:    strings.TrimSpace(os.Getenv("OPENCODE_BASE_URL")),
+		OpenCodeModel:      strings.TrimSpace(os.Getenv("OPENCODE_MODEL")),
 		Port:               getenv("ATHENA_PORT", "7777"),
 		Bind:               getenv("ATHENA_BIND", "0.0.0.0"),
 		BindLocked:         strings.TrimSpace(os.Getenv("ATHENA_BIND")) != "",
@@ -146,6 +152,13 @@ func LoadConfig() *Config {
 		cfg.ChatBaseURL = "https://text.pollinations.ai/openai"
 	} else {
 		cfg.ChatBaseURL = strings.TrimSuffix(cfg.ChatBaseURL, "/")
+	}
+	if cfg.OpenCodeBaseURL != "" {
+		if u, err := url.Parse(cfg.OpenCodeBaseURL); err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+			cfg.OpenCodeBaseURL = "https://opencode.ai/inference/openai/v1"
+		} else {
+			cfg.OpenCodeBaseURL = strings.TrimSuffix(cfg.OpenCodeBaseURL, "/")
+		}
 	}
 	for _, o := range strings.Split(os.Getenv("ATHENA_ALLOWED_ORIGINS"), ",") {
 		if o = strings.TrimSpace(o); o != "" && len(o) <= 253 {

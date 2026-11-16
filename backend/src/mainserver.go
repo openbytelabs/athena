@@ -238,8 +238,19 @@ func (c *MainClient) nodeLoop(ctx context.Context) {
 				c.noteError(err)
 				status := mainErrorStatus(err)
 				if status == http.StatusUnauthorized || status == http.StatusForbidden {
-					c.log.Warn("main node enrollment rejected, stopping node runtime", "status", status)
-					return
+					if c.cfg.MainEnrollmentKey == "" {
+						c.log.Warn("main node enrollment rejected, stopping node runtime", "status", status)
+						return
+					}
+					c.clearNodeCredentials()
+					c.log.Warn("main node enrollment rejected, retrying with enrollment key", "status", status)
+					if !sleepCtx(ctx, backoff) {
+						return
+					}
+					if backoff < 60*time.Second {
+						backoff *= 2
+					}
+					continue
 				}
 				c.log.Warn("main node register failed", "err", err)
 				if !sleepCtx(ctx, backoff) {
@@ -256,8 +267,16 @@ func (c *MainClient) nodeLoop(ctx context.Context) {
 			c.noteError(err)
 			status := mainErrorStatus(err)
 			if status == http.StatusUnauthorized || status == http.StatusForbidden {
-				c.log.Warn("main node credential rejected, stopping node runtime", "status", status)
-				return
+				if c.cfg.MainEnrollmentKey == "" {
+					c.log.Warn("main node credential rejected, stopping node runtime", "status", status)
+					return
+				}
+				c.clearNodeCredentials()
+				c.log.Warn("main node credential rejected, re-enrolling", "status", status)
+				if !sleepCtx(ctx, backoff) {
+					return
+				}
+				continue
 			}
 			if status == http.StatusNotFound {
 				if c.cfg.MainEnrollmentKey == "" {

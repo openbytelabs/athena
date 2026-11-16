@@ -984,56 +984,85 @@ var SystemPrompt = strings.Join([]string{
 }, "\n")
 
 type Agent struct {
-	cfg          *Config
-	main         *MainClient
-	primary      *ChatClient
-	fallback     *ChatClient
-	primaryModel string
-	browser      *Browser
-	monitor      *Monitor
-	sched        *Scheduler
-	approvals    *ApprovalManager
-	mem          *MemoryStore
-	sess         *SessionStore
-	prov         *ProviderStore
-	wid          *WidgetStore
-	cal          *CalendarStore
-	log          *slog.Logger
-	cb           *chatBreaker
-	engine       string
-	mu           sync.Mutex
-	sessions     map[string][]ChatMessage
-	order        []string
-	mailMu       sync.Mutex
-	lastMail     map[string]string
-	lastDesc     map[string]string
-	lastOpen     map[string]string
-	pendingDelay map[string]int
+	cfg           *Config
+	main          *MainClient
+	opencode      *ChatClient
+	opencodeModel string
+	primary       *ChatClient
+	fallback      *ChatClient
+	primaryModel  string
+	fallbackModel string
+	browser       *Browser
+	monitor       *Monitor
+	sched         *Scheduler
+	approvals     *ApprovalManager
+	mem           *MemoryStore
+	sess          *SessionStore
+	prov          *ProviderStore
+	wid           *WidgetStore
+	cal           *CalendarStore
+	log           *slog.Logger
+	cb            *chatBreaker
+	engine        string
+	mu            sync.Mutex
+	sessions      map[string][]ChatMessage
+	order         []string
+	mailMu        sync.Mutex
+	lastMail      map[string]string
+	lastDesc      map[string]string
+	lastOpen      map[string]string
+	pendingDelay  map[string]int
 }
 
 func NewAgent(cfg *Config, b *Browser, m *Monitor, s *Scheduler, log *slog.Logger, approvals *ApprovalManager, mem *MemoryStore, sess *SessionStore, prov *ProviderStore, wid *WidgetStore, cal *CalendarStore) *Agent {
-	return &Agent{
-		cfg:          cfg,
-		primary:      NewChatClient("primary", cfg.ChatAPIKey, cfg.ChatBaseURL, 45*time.Second),
-		fallback:     NewChatClient("groq", cfg.GroqAPIKey, cfg.GroqBaseURL, 60*time.Second),
-		primaryModel: cfg.ChatModel,
-		browser:      b,
-		monitor:      m,
-		sched:        s,
-		log:          log,
-		approvals:    approvals,
-		mem:          mem,
-		sess:         sess,
-		prov:         prov,
-		wid:          wid,
-		cal:          cal,
-		sessions:     make(map[string][]ChatMessage),
-		cb:           &chatBreaker{},
-		lastMail:     make(map[string]string),
-		lastDesc:     make(map[string]string),
-		lastOpen:     make(map[string]string),
-		pendingDelay: make(map[string]int),
+	a := &Agent{
+		cfg:           cfg,
+		primary:       NewChatClient("primary", cfg.ChatAPIKey, cfg.ChatBaseURL, 45*time.Second),
+		fallback:      NewChatClient("groq", cfg.GroqAPIKey, cfg.GroqBaseURL, 60*time.Second),
+		primaryModel:  cfg.ChatModel,
+		fallbackModel: cfg.Model,
+		browser:       b,
+		monitor:       m,
+		sched:         s,
+		log:           log,
+		approvals:     approvals,
+		mem:           mem,
+		sess:          sess,
+		prov:          prov,
+		wid:           wid,
+		cal:           cal,
+		sessions:      make(map[string][]ChatMessage),
+		cb:            &chatBreaker{},
+		lastMail:      make(map[string]string),
+		lastDesc:      make(map[string]string),
+		lastOpen:      make(map[string]string),
+		pendingDelay:  make(map[string]int),
 	}
+	a.applyOpenCodeClient()
+	return a
+}
+
+func (a *Agent) applyOpenCodeClient() {
+	base := strings.TrimSuffix(strings.TrimSpace(a.cfg.OpenCodeBaseURL), "/")
+	if base == "" {
+		base = "https://opencode.ai/inference/openai/v1"
+	}
+	model := strings.TrimSpace(a.cfg.OpenCodeModel)
+	if model == "" {
+		model = strings.TrimSpace(a.cfg.ChatModel)
+	}
+	if model == "" {
+		model = "openai/gpt-oss-20b"
+	}
+	a.mu.Lock()
+	if strings.TrimSpace(a.cfg.OpenCodeAPIKey) != "" {
+		a.opencode = NewChatClient("opencode", a.cfg.OpenCodeAPIKey, base, 60*time.Second)
+		a.opencodeModel = model
+	} else {
+		a.opencode = nil
+		a.opencodeModel = ""
+	}
+	a.mu.Unlock()
 }
 
 func (a *Agent) rebuildClients() {
@@ -1043,7 +1072,31 @@ func (a *Agent) rebuildClients() {
 	a.primary = primary
 	a.fallback = fallback
 	a.primaryModel = a.cfg.ChatModel
+	a.fallbackModel = a.cfg.Model
 	a.mu.Unlock()
+	a.applyOpenCodeClient()
+}
+
+type chatTier struct {
+	name   string
+	client *ChatClient
+	model  string
+}
+
+func (a *Agent) chatTiers() []chatTier {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	tiers := make([]chatTier, 0, 3)
+	if a.opencode != nil {
+		tiers = append(tiers, chatTier{"opencode", a.opencode, a.opencodeModel})
+	}
+	if a.primary != nil {
+		tiers = append(tiers, chatTier{"primary", a.primary, a.primaryModel})
+	}
+	if a.fallback != nil {
+		tiers = append(tiers, chatTier{"groq", a.fallback, a.fallbackModel})
+	}
+	return tiers
 }
 
 func (a *Agent) memoryBlock() string {
@@ -1063,37 +1116,41 @@ func (a *Agent) memoryBlock() string {
 }
 
 func (a *Agent) chat(ctx context.Context, msgs []ChatMessage, tools []Tool) (*chatResp, error) {
-	if a.cb.allow() {
-		resp, err := a.primary.Chat(ctx, a.primaryModel, msgs, tools)
+	tiers := a.chatTiers()
+	if len(tiers) == 0 {
+		return nil, fmt.Errorf("no chat client configured")
+	}
+	var lastErr error
+	for i, tier := range tiers {
+		if i < len(tiers)-1 && !a.cb.allow() {
+			continue
+		}
+		resp, err := tier.client.Chat(ctx, tier.model, msgs, tools)
 		if err == nil && len(resp.Choices) == 0 {
 			select {
 			case <-ctx.Done():
 			case <-time.After(2 * time.Second):
 			}
-			resp, err = a.primary.Chat(ctx, a.primaryModel, msgs, tools)
+			resp, err = tier.client.Chat(ctx, tier.model, msgs, tools)
 		}
 		if err == nil && len(resp.Choices) > 0 {
 			a.cb.ok()
 			a.mu.Lock()
-			a.engine = a.primaryModel
+			a.engine = tier.model
 			a.mu.Unlock()
 			return resp, nil
 		}
 		if err == nil {
-			err = fmt.Errorf("primary: empty choices")
+			err = fmt.Errorf("%s: empty choices", tier.name)
 		}
+		lastErr = err
 		a.cb.fail()
-		a.log.Warn("primary chat failed, using fallback", "err", err)
-	} else {
-		a.log.Info("primary circuit open, using fallback")
+		a.log.Warn("chat tier failed", "tier", tier.name, "err", err)
 	}
-	resp, err := a.fallback.Chat(ctx, a.cfg.Model, msgs, tools)
-	if err == nil {
-		a.mu.Lock()
-		a.engine = a.cfg.Model
-		a.mu.Unlock()
+	if lastErr == nil {
+		lastErr = fmt.Errorf("chat circuit open")
 	}
-	return resp, err
+	return nil, lastErr
 }
 
 func (a *Agent) lastEngine() string {
@@ -1300,6 +1357,14 @@ func (a *Agent) chatSmart(ctx context.Context, prov *Provider, msgs []ChatMessag
 	c := NewChatClient("pool", prov.APIKey, prov.BaseURL, 60*time.Second)
 	resp, err := c.Chat(ctx, prov.Model, msgs, tools)
 	if err != nil {
+		if alt := alternatePoolBase(prov.BaseURL); alt != "" {
+			altResp, altErr := NewChatClient("pool", prov.APIKey, alt, 60*time.Second).Chat(ctx, prov.Model, msgs, tools)
+			if altErr == nil {
+				resp, err = altResp, nil
+			}
+		}
+	}
+	if err != nil {
 		a.log.Warn("pool provider failed, using fallback", "provider", prov.Label, "err", err)
 		fb, ferr := a.chat(ctx, msgs, tools)
 		if ferr != nil {
@@ -1318,6 +1383,15 @@ func (a *Agent) chatSmart(ctx context.Context, prov *Provider, msgs []ChatMessag
 	a.engine = prov.Label
 	a.mu.Unlock()
 	return resp.Choices[0].Message, nil
+}
+
+func alternatePoolBase(base string) string {
+	base = strings.TrimSuffix(strings.TrimSpace(base), "/")
+	rest := strings.TrimPrefix(strings.TrimPrefix(base, "https://"), "http://")
+	if rest == "" || strings.Contains(rest, "/") {
+		return ""
+	}
+	return base + "/v1"
 }
 
 func (a *Agent) routeModel(ctx context.Context, userMsg string) *Provider {

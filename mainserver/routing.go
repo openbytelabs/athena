@@ -815,6 +815,7 @@ func (a *App) handleChat(w http.ResponseWriter, r *http.Request) {
 		payload["account_provider"] = provider.ID
 	}
 	var scheduled *Task
+	var directErr error
 	if taskRequestWanted(normTaskText(msg)) {
 		if moment, ok := parseTaskMoment(msg, time.Now()); ok {
 			task, err := a.buildTask(user, client.ID, msg, "", moment.Unix(), 0, "once", cleanText(req.Model, 120))
@@ -832,13 +833,14 @@ func (a *App) handleChat(w http.ResponseWriter, r *http.Request) {
 	var err error
 	if provider != nil {
 		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
-		direct, directErr := a.directChat(ctx, provider, msg)
+		direct, derr := a.directChat(ctx, provider, msg)
 		cancel()
-		if directErr == nil && strings.TrimSpace(direct) != "" {
+		if derr == nil && strings.TrimSpace(direct) != "" {
 			reply = direct
 			engine = provider.Label
-		} else if directErr != nil {
-			a.log.Warn("direct chat failed", "provider", provider.Label, "err", directErr)
+		} else if derr != nil {
+			directErr = derr
+			a.log.Warn("direct chat failed", "provider", provider.Label, "err", derr)
 		}
 	}
 	if strings.TrimSpace(reply) == "" {
@@ -866,6 +868,10 @@ func (a *App) handleChat(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
+		if directErr != nil {
+			writeErr(w, http.StatusBadGateway, directErr.Error())
+			return
+		}
 		writeErr(w, http.StatusServiceUnavailable, err.Error())
 		return
 	}
@@ -878,6 +884,10 @@ func (a *App) handleChat(w http.ResponseWriter, r *http.Request) {
 				"engine":     "scheduler",
 				"task_id":    scheduled.ID,
 			})
+			return
+		}
+		if directErr != nil {
+			writeErr(w, http.StatusBadGateway, directErr.Error())
 			return
 		}
 		writeErr(w, http.StatusBadGateway, "assistant unavailable")
@@ -894,7 +904,7 @@ func (a *App) handleChat(w http.ResponseWriter, r *http.Request) {
 		routed = !result.Selected.Self
 		latency = result.LatencyMS
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	response := map[string]any{
 		"request_id":      requestID,
 		"reply":           reply,
 		"session":         session,
@@ -902,11 +912,18 @@ func (a *App) handleChat(w http.ResponseWriter, r *http.Request) {
 		"selected_server": selected,
 		"routed":          routed,
 		"latency_ms":      latency,
-	})
+	}
+	if scheduled != nil {
+		response["task_id"] = scheduled.ID
+	}
+	writeJSON(w, http.StatusOK, response)
 }
 
 func (a *App) handleDiscovery(w http.ResponseWriter, r *http.Request) {
 	if _, ok := a.auth.RequireClient(w, r, "servers", "search"); !ok {
+		return
+	}
+	if _, _, ok := a.auth.RequireUser(w, r); !ok {
 		return
 	}
 	service := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("service")))

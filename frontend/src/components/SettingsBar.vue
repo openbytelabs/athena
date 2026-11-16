@@ -538,6 +538,7 @@ async function unlinkComputer() {
     computerBusy.value = false;
   }
 }
+
 function saveMain() {
   if (!mainUrl.value.trim()) {
     main.error = "Sunucu adresi gerekli.";

@@ -1,6 +1,6 @@
 import { reactive } from "vue";
 import { trackOutput } from "./audio.js";
-import { main, mainChat, mainSpeech } from "./mainapi.js";
+import { main, mainChat } from "./mainapi.js";
 function loadChatModel() {
   try { return localStorage.getItem("athena-model") || "auto"; } catch { return "auto"; }
 }
@@ -297,45 +297,34 @@ export function playBlob(blob) {
   });
 }
 export function speakFallback(text) {
-  try {
-    const u = new SpeechSynthesisUtterance(text);
-    u.lang = "tr-TR";
-    speechSynthesis.speak(u);
-  } catch {}
+  return new Promise((resolve) => {
+    try {
+      if (typeof window === "undefined" || !("speechSynthesis" in window)) {
+        resolve(false);
+        return;
+      }
+      const u = new SpeechSynthesisUtterance(text);
+      u.lang = "tr-TR";
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        resolve(true);
+      };
+      u.onend = done;
+      u.onerror = done;
+      speechSynthesis.cancel();
+      speechSynthesis.speak(u);
+      setTimeout(done, Math.min(90000, 1200 + text.length * 55));
+    } catch {
+      resolve(false);
+    }
+  });
 }
 export async function speakText(t) {
   if (!t) return;
   setPhase("speaking");
-  const accountMode = !!(main.token && main.url && main.clientId && main.clientSecret);
-  if (t.length > 1000) {
-    if (accountMode) {
-      setStatus("Metin sunucu sesi için çok uzun.");
-      setPhase("idle");
-      return;
-    }
-    speakFallback(t);
-    setPhase("idle");
-    return;
-  }
-  try {
-    const serverAudio = await mainSpeech(t);
-    if (serverAudio) { await playBlob(serverAudio); return; }
-  } catch {}
-  if (accountMode) {
-    setStatus("Sunucu sesi alınamadı. Ana sunucu bağlantısını kontrol et.");
-    setPhase("idle");
-    return;
-  }
-  try {
-    const res = await fetch("/api/speech", {
-      method: "POST",
-      headers: authHeaders({ "Content-Type": "application/json" }),
-      body: JSON.stringify({ text: t })
-    });
-    const ct = res.headers.get("Content-Type") || "";
-    if (res.ok && ct.includes("audio")) { await playBlob(await res.blob()); return; }
-  } catch {}
-  speakFallback(t);
+  await speakFallback(t);
   setPhase("idle");
 }
 export async function sendChat(text) {

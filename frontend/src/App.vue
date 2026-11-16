@@ -67,11 +67,6 @@
 <span class="status-dot"></span>
 <span>{{ statusLabel }}</span>
 </div>
-<div class="caption">
-<div class="caption-window">
-<p class="caption-text">{{ store.caption }}</p>
-</div>
-</div>
 <VoiceBar />
 </div>
 <div class="stage-chat">

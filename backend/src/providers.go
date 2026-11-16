@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -189,7 +190,7 @@ func (s *ProviderStore) Add(label, ptype, base, key, model string) (*Provider, e
 	return p, nil
 }
 
-func (s *ProviderStore) Update(id string, label, base, key *string, keepKey bool) (*Provider, error) {
+func (s *ProviderStore) Update(id string, label, base, key, model *string, keepKey bool) (*Provider, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	p, ok := s.recs[id]
@@ -213,6 +214,12 @@ func (s *ProviderStore) Update(id string, label, base, key *string, keepKey bool
 			p.APIKey = ""
 		} else if strings.TrimSpace(*key) != "" {
 			p.APIKey = strings.TrimSpace(truncateRunes(*key, 500))
+		}
+	}
+	if model != nil {
+		v := strings.TrimSpace(truncateRunes(*model, 200))
+		if v != "" {
+			p.Model = v
 		}
 	}
 	s.persistLocked()
@@ -268,28 +275,140 @@ func (s *ProviderStore) All() []*Provider {
 	return out
 }
 
-func testOpenAIProvider(ctx context.Context, base, key string) error {
-	req, err := http.NewRequestWithContext(ctx, "GET", strings.TrimSuffix(base, "/")+"/models", nil)
+type providerAuthError struct {
+	msg string
+}
+
+func (e *providerAuthError) Error() string {
+	return e.msg
+}
+
+func providerBaseCandidates(base string) []string {
+	out := []string{}
+	trimmed := strings.TrimSuffix(strings.TrimSpace(base), "/")
+	if trimmed == "" {
+		trimmed = "https://api.openai.com/v1"
+	}
+	out = append(out, trimmed)
+	rest := strings.TrimPrefix(strings.TrimPrefix(trimmed, "https://"), "http://")
+	if !strings.Contains(rest, "/") {
+		out = append(out, trimmed+"/v1")
+	}
+	return out
+}
+
+func providerStatusError(label string, resp *http.Response, body []byte) error {
+	text := strings.TrimSpace(string(body))
+	if len(text) > 240 {
+		text = text[:240]
+	}
+	if text == "" {
+		return fmt.Errorf("%s: %d", label, resp.StatusCode)
+	}
+	return fmt.Errorf("%s: %d %s", label, resp.StatusCode, text)
+}
+
+func providerAuthFailed(err error) bool {
+	var authErr *providerAuthError
+	return errors.As(err, &authErr)
+}
+
+func probeOpenAIModels(ctx context.Context, client *http.Client, base, key string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/models", nil)
 	if err != nil {
 		return err
 	}
 	if strings.TrimSpace(key) != "" {
 		req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(key))
 	}
-	client := &http.Client{Timeout: 20 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 8<<10))
-	if resp.StatusCode == 401 || resp.StatusCode == 403 {
-		return fmt.Errorf("api anahtari gecersiz")
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<10))
+	if resp.StatusCode == http.StatusOK {
+		return nil
 	}
-	if resp.StatusCode != 200 {
-		return fmt.Errorf("provider %d", resp.StatusCode)
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return &providerAuthError{msg: "api anahtari gecersiz veya yetkisiz"}
 	}
-	return nil
+	return providerStatusError("model listesi", resp, body)
+}
+
+func probeOpenAIChat(ctx context.Context, client *http.Client, base, key, model string, withLimit bool) error {
+	if strings.TrimSpace(model) == "" {
+		model = "gpt-4o-mini"
+	}
+	payload := map[string]any{
+		"model":    model,
+		"messages": []map[string]string{{"role": "user", "content": "ping"}},
+	}
+	if withLimit {
+		payload["max_tokens"] = 1
+	}
+	raw, _ := json.Marshal(payload)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/chat/completions", bytes.NewReader(raw))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if strings.TrimSpace(key) != "" {
+		req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(key))
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<10))
+	if resp.StatusCode == http.StatusOK {
+		return nil
+	}
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return &providerAuthError{msg: "api anahtari gecersiz veya yetkisiz"}
+	}
+	return providerStatusError("chat denemesi", resp, body)
+}
+
+func testOpenAIProvider(ctx context.Context, base, key, model string) error {
+	client := &http.Client{Timeout: 25 * time.Second}
+	candidates := providerBaseCandidates(base)
+	var lastErr error
+	for _, candidate := range candidates {
+		err := probeOpenAIModels(ctx, client, candidate, key)
+		if err == nil {
+			return nil
+		}
+		if providerAuthFailed(err) {
+			return err
+		}
+		lastErr = err
+	}
+	for _, candidate := range candidates {
+		err := probeOpenAIChat(ctx, client, candidate, key, model, true)
+		if err == nil {
+			return nil
+		}
+		if providerAuthFailed(err) {
+			return err
+		}
+		lastErr = err
+		if strings.Contains(err.Error(), "400") {
+			err = probeOpenAIChat(ctx, client, candidate, key, model, false)
+			if err == nil {
+				return nil
+			}
+			if providerAuthFailed(err) {
+				return err
+			}
+			lastErr = err
+		}
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("provider erisilemedi")
+	}
+	return lastErr
 }
 
 type anthChatMessage struct {
@@ -466,8 +585,34 @@ func testAnthropicProvider(ctx context.Context, base, key, model string) error {
 	if strings.TrimSpace(model) == "" {
 		model = "claude-sonnet-4-5"
 	}
-	_, err := anthropicChat(ctx, base, key, model, []ChatMessage{{Role: "user", Content: "hi"}}, nil)
-	if err != nil {
+	if strings.TrimSpace(key) == "" {
+		return fmt.Errorf("anthropic api anahtari gerekli")
+	}
+	client := &http.Client{Timeout: 30 * time.Second}
+	for _, candidate := range providerBaseCandidates(base) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, candidate+"/models", nil)
+		if err != nil {
+			return err
+		}
+		req.Header.Set("x-api-key", strings.TrimSpace(key))
+		req.Header.Set("anthropic-version", "2023-06-01")
+		resp, err := client.Do(req)
+		if err != nil {
+			continue
+		}
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<10))
+		resp.Body.Close()
+		if resp.StatusCode == http.StatusOK {
+			return nil
+		}
+		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+			return &providerAuthError{msg: "api anahtari gecersiz veya yetkisiz"}
+		}
+		if len(body) > 0 {
+			continue
+		}
+	}
+	if _, err := anthropicChat(ctx, base, key, model, []ChatMessage{{Role: "user", Content: "ping"}}, nil); err != nil {
 		return err
 	}
 	return nil
@@ -521,11 +666,12 @@ func (s *Server) handleProviderItem(w http.ResponseWriter, r *http.Request) {
 			Label   *string `json:"label"`
 			BaseURL *string `json:"base_url"`
 			APIKey  *string `json:"api_key"`
+			Model   *string `json:"model"`
 		}
 		if !decodeJSON(w, r, 8<<10, &req) {
 			return
 		}
-		p, err := s.agent.prov.Update(id, req.Label, req.BaseURL, req.APIKey, true)
+		p, err := s.agent.prov.Update(id, req.Label, req.BaseURL, req.APIKey, req.Model, true)
 		if err != nil {
 			writeErr(w, 404, err.Error())
 			return
@@ -565,7 +711,7 @@ func (s *Server) handleProviderTest(w http.ResponseWriter, r *http.Request) {
 	if p.Type == "anthropic" {
 		err = testAnthropicProvider(ctx, p.BaseURL, p.APIKey, p.Model)
 	} else {
-		err = testOpenAIProvider(ctx, p.BaseURL, p.APIKey)
+		err = testOpenAIProvider(ctx, p.BaseURL, p.APIKey, p.Model)
 	}
 	if err != nil {
 		s.log.Warn("provider test failed", "id", id, "err", err)

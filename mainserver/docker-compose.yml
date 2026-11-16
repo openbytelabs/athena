@@ -27,10 +27,6 @@ services:
       MAIN_ALLOWED_ORIGINS: "${MAIN_ALLOWED_ORIGINS:-}"
       MAIN_TRUST_PROXY: "${MAIN_TRUST_PROXY:-false}"
       MAIN_WEBRTC_ENABLED: "${MAIN_WEBRTC_ENABLED:-true}"
-      MAIN_TTS_ENABLED: "${MAIN_TTS_ENABLED:-true}"
-      MAIN_TTS_VOICE: "${MAIN_TTS_VOICE:-male_2}"
-      MAIN_TTS_PYTHON: "${MAIN_TTS_PYTHON:-python3}"
-      MAIN_TTS_MODEL: "${MAIN_TTS_MODEL:-pocket-tts-turkish}"
       MAIN_STUN_URLS: "${MAIN_STUN_URLS:-}"
       MAIN_TURN_URLS: "${MAIN_TURN_URLS:-}"
       MAIN_TURN_SECRET: "${MAIN_TURN_SECRET:-}"
@@ -47,7 +43,7 @@ services:
       start_period: 15s
     read_only: true
     tmpfs:
-      - /tmp:size=16m,mode=1777
+      - /tmp:size=256m,mode=1777
     cap_drop:
       - ALL
     security_opt:
