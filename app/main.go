@@ -68,7 +68,7 @@ func repoRoot() (string, error) {
 		}
 		parent := filepath.Dir(dir)
 		if parent == dir {
-			return "", fmt.Errorf("proje kok dizini bulunamadi")
+			return "", fmt.Errorf("proje kök dizini bulunamadı.")
 		}
 		dir = parent
 	}

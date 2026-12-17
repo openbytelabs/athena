@@ -15,7 +15,6 @@
 <button type="button" class="tool-btn" :title="modeTitle" @click="cycleMode"><i :class="modeIcon"></i></button>
 <select class="model-sel" v-model="store.chatModel" @change="onModel" title="Model havuzu: Otomatik rootLLM seçer">
 <option value="auto">Otomatik</option>
-<option v-if="main.providerActiveId" value="account">Hesap modeli</option>
 <option v-for="p in store.providers" :key="p.id" :value="p.id">{{ p.label }}</option>
 </select>
 <span class="bar-spacer"></span>
@@ -30,7 +29,6 @@
 <script setup>
 import { computed, nextTick, ref, watch } from "vue";
 import { reopenDesc, reopenMail, saveChatModel, saveKeys, sendChat, store } from "../api.js";
-import { main } from "../mainapi.js";
 const text = ref("");
 const logEl = ref(null);
 const composerEl = ref(null);

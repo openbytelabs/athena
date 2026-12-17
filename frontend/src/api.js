@@ -1,6 +1,5 @@
 import { reactive } from "vue";
 import { trackOutput } from "./audio.js";
-import { main, mainChat } from "./mainapi.js";
 function loadChatModel() {
   try { return localStorage.getItem("athena-model") || "auto"; } catch { return "auto"; }
 }
@@ -8,26 +7,11 @@ export function saveChatModel(v) {
   store.chatModel = v || "auto";
   try { localStorage.setItem("athena-model", store.chatModel); } catch {}
 }
-function takePhoneToken() {
-  try {
-    const raw = location.hash.startsWith("#") ? location.hash.slice(1) : location.hash;
-    if (!raw) return "";
-    const params = new URLSearchParams(raw);
-    const token = (params.get("athena-token") || "").trim();
-    if (!token) return "";
-    params.delete("athena-token");
-    const rest = params.toString();
-    history.replaceState(null, "", location.pathname + location.search + (rest ? "#" + rest : ""));
-    return token;
-  } catch { return ""; }
-}
 function loadToken() {
-  const phoneToken = takePhoneToken();
-  if (phoneToken) {
-    try { localStorage.setItem("athena-token", phoneToken); } catch {}
-    return phoneToken;
-  }
   try { return localStorage.getItem("athena-token") || ""; } catch { return ""; }
+}
+function loadClap() {
+  try { return localStorage.getItem("athena-clap") === "1"; } catch { return false; }
 }
 function loadMailAddresses() {
   try {
@@ -37,6 +21,14 @@ function loadMailAddresses() {
     return [];
   } catch { return []; }
 }
+function normalizeAssistantName(v) {
+  const name = String(v || "").trim().replace(/\s+/g, " ").slice(0, 40);
+  return name || "Athena";
+}
+function loadAssistantName() {
+  try { return normalizeAssistantName(localStorage.getItem("athena-name")); } catch { return "Athena"; }
+}
+const initialAssistantName = loadAssistantName();
 export const store = reactive({
   view: "home",
   booted: false,
@@ -54,7 +46,8 @@ export const store = reactive({
   lastRecent: Math.floor(Date.now() / 1000),
   tests: { telegram: "idle", slack: "idle", discord: "idle" },
   caption: "Merhaba, nasıl yardımcı olabilirim?",
-  project: "Project Athena",
+  assistantName: initialAssistantName,
+  project: "Project " + initialAssistantName,
   keys: [],
   memory: [],
   sessions: [],
@@ -69,10 +62,13 @@ export const store = reactive({
   gamesLaunching: "",
   chatModel: loadChatModel(),
   settingsTab: "genel",
+  gate: "checking",
+  gateBusy: false,
+  gateError: "",
+  clap: loadClap(),
+  clapState: "off",
   system: {},
   platform: {},
-  phone: null,
-  phoneSaving: false,
   mailModal: null,
   descModal: null,
   mailAddresses: loadMailAddresses()
@@ -84,10 +80,61 @@ export function saveToken(v) {
     else localStorage.removeItem("athena-token");
   } catch {}
 }
+export function saveClapSetting(v) {
+  store.clap = !!v;
+  try { localStorage.setItem("athena-clap", store.clap ? "1" : "0"); } catch {}
+}
+export function saveAssistantName(v) {
+  const name = normalizeAssistantName(v);
+  store.assistantName = name;
+  store.project = "Project " + name;
+  try { localStorage.setItem("athena-name", name); } catch {}
+  return name;
+}
 function authHeaders(extra) {
   const h = Object.assign({}, extra || {});
   if (store.apiToken) h["X-Api-Key"] = store.apiToken;
   return h;
+}
+export async function probeAuth() {
+  let connected = false;
+  let ok = false;
+  try {
+    const res = await fetch("/api/system", { headers: authHeaders(), cache: "no-store" });
+    connected = true;
+    ok = res.ok;
+  } catch {
+    connected = false;
+  }
+  store.connected = connected;
+  store.gate = ok ? "open" : "locked";
+  return ok;
+}
+export async function unlockApp(key) {
+  saveToken(key);
+  store.gateBusy = true;
+  store.gateError = "";
+  try {
+    const ok = await probeAuth();
+    if (!ok) {
+      store.gateError = store.connected
+        ? "Anahtar kabul edilmedi. Sunucudaki ATHENA_API_TOKEN ile aynı olmalı."
+        : "Sunucuya ulaşılamadı. Arka ucun 7777 portunda çalıştığından emin ol.";
+      return false;
+    }
+    return true;
+  } finally {
+    store.gateBusy = false;
+  }
+}
+export function lockApp() {
+  store.gate = "locked";
+  store.gateError = "";
+}
+export function clearToken() {
+  saveToken("");
+  store.gate = "locked";
+  store.gateError = "";
 }
 let idCounter = 1;
 export function pushMessage(role, text) {
@@ -212,10 +259,10 @@ function decodeHeader(v) {
 async function readError(res, fallback) {
   try {
     const data = await res.json();
-    if (res.status === 401) return "Sunucu erişim anahtarı istiyor. Ayarlar bölümüne API anahtarını gir.";
+    if (res.status === 401) return "Erişim anahtarı gerekli. Kilidi açmak için anahtarı gir.";
     return data.error || fallback;
   } catch {
-    if (res.status === 401) return "Sunucu erişim anahtarı istiyor. Ayarlar bölümüne API anahtarını gir.";
+    if (res.status === 401) return "Erişim anahtarı gerekli. Kilidi açmak için anahtarı gir.";
     return fallback;
   }
 }
@@ -335,29 +382,22 @@ export async function sendChat(text) {
   setPhase("thinking");
   setStatus("Yanıt hazırlanıyor...");
   store.caption = "Yanıt hazırlanıyor...";
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 190000);
   try {
     let data = null;
-    if (main.token && main.url && main.clientId && main.clientSecret) {
-      try {
-        data = await mainChat(msg, store.session, store.chatModel);
-      } catch (err) {
-        pushMessage("athena", err.message || "Ana sunucuya ulaşılamadı.");
-        store.caption = "Ana sunucuya ulaşılamadı.";
-        return;
-      }
-    } else {
-      const res = await fetch("/api/chat", {
-        method: "POST",
-        headers: authHeaders({ "Content-Type": "application/json" }),
-        body: JSON.stringify({ message: msg, session: store.session, model: store.chatModel })
-      });
-      if (!res.ok) {
-        pushMessage("athena", await readError(res, "Sohbet isteği başarısız oldu."));
-        store.caption = "Bir sorun oldu, tekrar dene.";
-        return;
-      }
-      data = await res.json();
+    const res = await fetch("/api/chat", {
+      method: "POST",
+      headers: authHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({ message: msg, session: store.session, model: store.chatModel }),
+      signal: controller.signal
+    });
+    if (!res.ok) {
+      pushMessage("athena", await readError(res, "Sohbet isteği başarısız oldu."));
+      store.caption = "Bir sorun oldu, tekrar dene.";
+      return;
     }
+    data = await res.json();
     const raw = data.reply || data.error || "hata";
     const sid = data.session || store.session;
     const reply = handleAssistantReply(sid, raw);
@@ -366,9 +406,15 @@ export async function sendChat(text) {
     speakText(reply || "");
   } catch (e) {
     store.connected = false;
-    pushMessage("athena", "Sunucuya ulaşılamadı. Arka ucun 7777 portunda çalıştığından emin ol.");
-    store.caption = "Bağlantı yok";
+    if (e && e.name === "AbortError") {
+      pushMessage("athena", "Yanıt çok uzun sürdü. Bağlantıyı kesip yeniden denedim; lütfen tekrar yaz.");
+      store.caption = "Zaman aşımı";
+    } else {
+      pushMessage("athena", "Sunucuya ulaşılamadı. Arka ucun 7777 portunda çalıştığından emin ol.");
+      store.caption = "Bağlantı yok";
+    }
   } finally {
+    clearTimeout(timer);
     store.busy = false;
     if (store.phase === "thinking") setPhase("idle");
     setStatus("");
@@ -518,42 +564,13 @@ export async function loadPlatform() {
     store.platform = info && typeof info === "object" ? info : {};
   } catch {}
 }
-export async function loadPhone() {
-  try {
-    const res = await fetch("/api/phone", { headers: authHeaders() });
-    if (!res.ok) return;
-    store.phone = await res.json();
-  } catch {}
-}
-export async function savePhone(data) {
-  store.phoneSaving = true;
-  try {
-    const res = await fetch("/api/phone", {
-      method: "POST",
-      headers: authHeaders({ "Content-Type": "application/json" }),
-      body: JSON.stringify(data)
-    });
-    const out = await res.json();
-    if (!res.ok) {
-      pushMessage("athena", await readError(res, "Telefon erişimi ayarlanamadı."));
-      return null;
-    }
-    store.phone = out;
-    return out;
-  } catch {
-    pushMessage("athena", "Sunucuya ulaşılamadı. Arka ucun çalıştığından emin ol.");
-    return null;
-  } finally {
-    store.phoneSaving = false;
-  }
-}
 export async function loadProviders() {
   try {
     const res = await fetch("/api/providers", { headers: authHeaders() });
     if (!res.ok) return;
     const list = await res.json();
     store.providers = Array.isArray(list) ? list : [];
-    if (store.chatModel !== "auto" && store.chatModel !== "account" && !store.providers.some((p) => p.id === store.chatModel)) {
+    if (store.chatModel !== "auto" && !store.providers.some((p) => p.id === store.chatModel)) {
       saveChatModel("auto");
     }
   } catch {}
@@ -889,6 +906,63 @@ async function controlAction(path, body) {
     return Object.assign({ ok: true }, data);
   } catch {
     return { ok: false, error: "Sunucuya ulaşılamadı. Arka ucun çalıştığından emin ol." };
+  }
+}
+
+export async function loadRemoteStatus() {
+  try {
+    const res = await fetch("/api/remote/status", { headers: authHeaders(), cache: "no-store" });
+    if (!res.ok) return null;
+    return await res.json();
+  } catch {
+    return null;
+  }
+}
+
+export async function refreshRemotePair() {
+  try {
+    const res = await fetch("/api/remote/pair", { method: "POST", headers: authHeaders({ "Content-Type": "application/json" }), body: "{}" });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) return { ok: false, error: data.error || "Eşleştirme yenilenemedi." };
+    return Object.assign({ ok: true }, data);
+  } catch {
+    return { ok: false, error: "Sunucuya ulaşılamadı." };
+  }
+}
+
+export async function fetchRemoteQR() {
+  try {
+    const res = await fetch("/api/remote/qr", { headers: authHeaders(), cache: "no-store" });
+    if (!res.ok) return "";
+    const blob = await res.blob();
+    return URL.createObjectURL(blob);
+  } catch {
+    return "";
+  }
+}
+
+export async function loadRemoteAudio() {
+  try {
+    const res = await fetch("/api/remote/audio/status", { headers: authHeaders(), cache: "no-store" });
+    if (!res.ok) return null;
+    return await res.json();
+  } catch {
+    return null;
+  }
+}
+
+export async function setRemoteAudio(change) {
+  try {
+    const res = await fetch("/api/remote/audio/policy", {
+      method: "POST",
+      headers: authHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify(change)
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) return Object.assign({ ok: false, error: data.error || "Ses ayarı kaydedilemedi." }, data);
+    return Object.assign({ ok: true }, data);
+  } catch {
+    return { ok: false, error: "Sunucuya ulaşılamadı." };
   }
 }
 

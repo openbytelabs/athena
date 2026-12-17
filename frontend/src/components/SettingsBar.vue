@@ -13,8 +13,21 @@
 <div class="set-content-head"><h1>{{ activeSection }}</h1></div>
 <div v-if="tab === 'genel'" class="card-grid">
 <div class="card">
+<h3><i class="fa-solid fa-tag"></i> Asistan adı</h3>
+<p>Arayüzün her yerinde görünen isim. Varsayılanı Athena; boş bırakırsan Athena'ya döner.</p>
+<div class="field">
+<label>İsim</label>
+<input v-model="nameDraft" maxlength="40" placeholder="Athena" autocomplete="off" @keyup.enter="saveName" />
+<span class="hint">Önizleme: Project {{ previewName }}</span>
+<div class="row" style="margin-top:10px">
+<button class="btn btn-primary" :disabled="!nameDirty" @click="saveName"><i class="fa-solid fa-floppy-disk"></i> Kaydet</button>
+<button class="tbtn" :disabled="store.assistantName === 'Athena'" @click="resetName"><i class="fa-solid fa-rotate-left"></i> Varsayılana dön</button>
+</div>
+</div>
+</div>
+<div class="card">
 <h3><i class="fa-solid fa-server"></i> Sunucu bağlantısı</h3>
-<p>Arka uç bu bilgisayarda çalışır. Telefon gibi diğer cihazlar Tailscale veya aynı Wi-Fi ağı üzerinden alttaki adreslerden bağlanabilir.</p>
+<p>Arka uç bu bilgisayarda çalışır. Aynı ağdaki diğer cihazlar alttaki adreslerden bağlanabilir.</p>
 <div class="conn-row">
 <span class="rail-dot" :class="store.connected ? 'is-on' : 'is-off'"></span>
 <span>{{ store.connected ? "Sunucuya bağlı" : "Sunucuya ulaşılamıyor" }}</span>
@@ -31,11 +44,24 @@
 <label>Erişim anahtarı</label>
 <input :value="store.apiToken" @input="onToken($event)" type="password" placeholder="Sunucuda ATHENA_API_TOKEN boşsa gerekmez" autocomplete="off" />
 <span class="hint">Sunucuda anahtar tanımlıysa buraya gir, tarayıcıda saklanır.</span>
+<div class="row" style="margin-top:10px">
+<button class="btn" @click="lockNow"><i class="fa-solid fa-lock"></i> Kilitle</button>
+<button class="btn" @click="wipeToken"><i class="fa-solid fa-eraser"></i> Anahtarı sil</button>
+</div>
 </div>
 <div class="field">
 <label>Oturum</label>
 <input v-model="store.session" placeholder="web" autocomplete="off" />
 </div>
+</div>
+<div class="card">
+<h3><i class="fa-solid fa-hands-clapping"></i> Alkışla açma</h3>
+<p>Açıkken iki kez alkışlayınca {{ store.assistantName }} konuşma moduna geçer; konuşman bitince mesajın otomatik gönderilir. Kayıt ve yanıt sırasında alkış dinlenmez.</p>
+<button class="switch-row" :class="{ 'is-on': store.clap }" role="switch" :aria-checked="store.clap" @click="toggleClap">
+<span class="switch-label">{{ store.clap ? "Açık" : "Kapalı" }}</span>
+<span class="switch"><span class="switch-knob"></span></span>
+</button>
+<div v-if="store.clap" class="side-note">{{ clapStateText }}</div>
 </div>
 <div class="card">
 <h3><i class="fa-solid fa-volume-high"></i> Sesli yanıt</h3>
@@ -55,150 +81,9 @@
 <h3><i class="fa-solid fa-circle-info"></i> Hakkında</h3>
 <p>Sade bir sesli ve yazılı asistan arayüzü.</p>
 <div class="about-foot">
-<span>Proje <strong>Project Athena</strong></span>
+<span>Proje <strong>{{ store.project }}</strong></span>
 <span>Sürüm <strong>1.0.0</strong></span>
 </div>
-</div>
-</div>
-<div v-if="tab === 'hesap'" class="card-grid">
-<div class="card">
-<h3><i class="fa-solid fa-server"></i> Ana sunucu</h3>
-<p>Hesap, sohbet ve çağrılar bu sunucu üzerinden çalışır. Buraya yalnızca istemci kimliği ve istemci anahtarı girilir; master anahtarı asla girilmez.</p>
-<div class="field">
-<label>Sunucu adresi</label>
-<input v-model="mainUrl" placeholder="https://athenaproxy.yigitkabak.tr" autocomplete="off" />
-</div>
-<div class="field">
-<label>İstemci kimliği</label>
-<input v-model="mainClientId" placeholder="cli_..." autocomplete="off" />
-</div>
-<div class="field">
-<label>İstemci anahtarı</label>
-<input v-model="mainClientSecret" type="password" placeholder="csk_..." autocomplete="off" />
-</div>
-<div class="row">
-<button class="btn btn-primary" @click="saveMain"><i class="fa-solid fa-floppy-disk"></i> Kaydet</button>
-</div>
-</div>
-<div class="card">
-<h3><i class="fa-solid fa-user"></i> Hesap</h3>
-<div v-if="main.user" class="account-box">
-<div class="account-row"><span>Ad</span><b>{{ main.user.name || "—" }}</b></div>
-<div class="account-row"><span>E-posta</span><b>{{ main.user.email }}</b></div>
-<div class="row">
-<button class="btn" @click="refreshAccount"><i class="fa-solid fa-rotate-right"></i> Yenile</button>
-<button class="btn" @click="logout"><i class="fa-solid fa-right-from-bracket"></i> Çıkış yap</button>
-</div>
-</div>
-<template v-else>
-<div class="auth-switch">
-<button :class="{ 'is-active': authMode === 'login' }" @click="authMode = 'login'">Giriş yap</button>
-<button :class="{ 'is-active': authMode === 'register' }" @click="authMode = 'register'">Hesap oluştur</button>
-</div>
-<div class="field">
-<label>E-posta</label>
-<input v-model="authEmail" type="email" placeholder="ornek@eposta.com" autocomplete="username" />
-</div>
-<div v-if="authMode === 'register'" class="field">
-<label>Ad</label>
-<input v-model="authName" placeholder="Adın" autocomplete="name" />
-</div>
-<div class="field">
-<label>Şifre</label>
-<input v-model="authPassword" type="password" :placeholder="authMode === 'register' ? 'En az 10 karakter' : 'Şifren'" autocomplete="current-password" />
-</div>
-<div class="row">
-<button class="btn btn-primary" :disabled="main.busy" @click="submitAuth"><i class="fa-solid fa-user-check"></i> {{ main.busy ? "Bekle..." : (authMode === "login" ? "Giriş yap" : "Hesap oluştur") }}</button>
-</div>
-</template>
-<div v-if="main.notice" class="account-ok">{{ main.notice }}</div>
-<div v-if="main.error" class="account-err">{{ main.error }}</div>
-<p class="side-note">Sesli arama için giriş zorunludur. Şifre en az 10 karakter olmalı.</p>
-</div>
-<div class="card">
-<h3><i class="fa-solid fa-desktop"></i> Bu bilgisayar</h3>
-<p>Aynı hesaba giriş yapan iPhone, bu bilgisayarı hesap üzerinden bulur. Ayrıca IP, Tailscale veya anahtar girmen gerekmez.</p>
-<div class="account-box">
-<div class="account-row">
-<span>Durum</span>
-<b>{{ computerLinked ? (computerSameUser ? "Hesaba bağlı" : "Başka hesaba bağlı") : "Bağlı değil" }}</b>
-</div>
-<div v-if="computerLinked" class="account-row"><span>Cihaz</span><b>{{ computer.server_id }}</b></div>
-<div v-if="computerLinked && computer.last_error" class="account-row"><span>Son hata</span><b>{{ computer.last_error }}</b></div>
-<div class="row">
-<button v-if="!computerLinked || !computerSameUser" class="btn btn-primary" :disabled="computerBusy || !main.token" @click="linkComputer">
-<i class="fa-solid fa-link"></i> {{ computerBusy ? "Bağlanıyor..." : "Bu bilgisayarı hesaba bağla" }}
-</button>
-<button v-else class="btn" :disabled="computerBusy" @click="unlinkComputer">
-<i class="fa-solid fa-link-slash"></i> {{ computerBusy ? "Bekle..." : "Bağlantıyı kaldır" }}
-</button>
-<button class="btn" :disabled="computerBusy" @click="loadComputer"><i class="fa-solid fa-rotate-right"></i> Durumu yenile</button>
-</div>
-</div>
-<div v-if="computerNotice" class="account-ok">{{ computerNotice }}</div>
-<div v-if="computerError" class="account-err">{{ computerError }}</div>
-<p class="side-note">Bağlantı bu bilgisayarda kalıcıdır. Uygulama yeniden açıldığında otomatik olarak hesaba döner.</p>
-</div>
-</div>
-<div v-if="tab === 'phone'" class="card-grid">
-<div class="card card-wide phone-card">
-<div class="phone-hero">
-<div>
-<div class="phone-kicker">Tailscale köprüsü</div>
-<h3><i class="fa-solid fa-mobile-screen-button"></i> Telefon erişimi</h3>
-</div>
-<span class="phone-state" :class="{ 'is-on': phone.active, 'is-error': phone.error }"><span class="rail-dot" :class="phone.active ? 'is-on' : (phone.error ? 'is-off' : '')"></span>{{ phoneStateLabel }}</span>
-</div>
-<p>Telefonda mikrofon izni için tarayıcı güvenli adres ister. Tailscale sertifikasıyla HTTPS açar; adresi telefondan açtığında ses izni çalışır. Kopyala bağlantısı erişim anahtarını da taşır, telefonda bir kez açıldığında anahtar saklanır.</p>
-<div class="proto-grid" role="group" aria-label="Telefon protokolü">
-<button class="proto-btn" :class="{ 'is-active': phone.mode === 'auto' }" :disabled="store.phoneSaving" @click="setPhoneMode('auto')"><b>OTOMATİK</b><small>Tailscale varsa HTTPS dener.</small></button>
-<button class="proto-btn" :class="{ 'is-active': phone.mode === 'on' }" :disabled="store.phoneSaving" @click="setPhoneMode('on')"><b>HTTPS</b><small>Sertifikayı zorunlu tut, mikrofon açılır.</small></button>
-<button class="proto-btn" :class="{ 'is-active': phone.mode === 'off' }" :disabled="store.phoneSaving" @click="setPhoneMode('off')"><b>HTTP</b><small>Yalnızca ağ içi, ses izni yok.</small></button>
-</div>
-<div class="phone-readout">
-<div class="phone-readout-label">Telefonda aç</div>
-<div class="phone-url">
-<code>{{ phoneUrl || "HTTPS henüz hazır değil" }}</code>
-<button v-if="phoneUrl" class="tbtn phone-copy" @click="copyPhone"><i class="fa-solid fa-copy"></i> Kopyala</button>
-</div>
-<div class="phone-facts">
-<div class="phone-fact"><span>Tailscale</span><b>{{ phone.tailscale ? (phone.ip || "bağlı") : "kapalı" }}</b></div>
-<div class="phone-fact"><span>Makine</span><b>{{ phone.magic_dns || "bulunamadı" }}</b></div>
-<div class="phone-fact"><span>Sertifika</span><b>{{ phone.cert_until ? fmtPhoneCert(phone.cert_until) : "yok" }}</b></div>
-<div class="phone-fact"><span>Port</span><b>{{ phone.port || "8443" }}</b></div>
-</div>
-</div>
-<div class="row">
-<div class="field" style="flex:1; min-width:180px">
-<label>Makine adı</label>
-<input v-model="phoneHost" placeholder="cihaz.tailnet.ts.net" autocomplete="off" />
-</div>
-<div class="field" style="width:120px">
-<label>HTTPS portu</label>
-<input v-model="phonePort" inputmode="numeric" placeholder="8443" autocomplete="off" />
-</div>
-<button class="btn btn-primary" :disabled="store.phoneSaving" @click="savePhoneSettings"><i class="fa-solid fa-floppy-disk"></i> {{ store.phoneSaving ? "Deneniyor..." : "Kaydet ve dene" }}</button>
-</div>
-<div v-if="phone.error" class="phone-alert">
-<b>{{ phone.error }}</b>
-<span>{{ phone.hint }}</span>
-<button class="tbtn" style="margin-top:8px" :disabled="store.phoneSaving" @click="retryPhone"><i class="fa-solid fa-rotate-right"></i> Yeniden dene</button>
-</div>
-<div class="phone-steps"><b>Tek seferlik:</b> Tailscale yönetim panelinde DNS bölümünden HTTPS Certificates açık olmalı. Telefonda {{ phoneUrl || "HTTPS adresini" }} aç, mikrofon iznini ver. Aynı tailnet üzerinden ağ dışından da çalışır.</div>
-</div>
-<div class="card">
-<h3><i class="fa-solid fa-arrow-up-right-from-square"></i> Telefon uygulaması</h3>
-<p>Athena iOS uygulamasının adresini ya da bağlantı şemasını buraya gir. Kaydettiğinde tarayıcıda saklanır, Aç düğmesi bu adrese yönlendirir.</p>
-<div class="field">
-<label>Uygulama adresi</label>
-<input v-model="phoneAppUrl" placeholder="athena:// veya https://telefon.example" autocomplete="off" />
-<span class="hint">Adres şeması yoksa https:// eklenir. Derin bağlantılar olduğu gibi açılır.</span>
-</div>
-<div class="row">
-<button class="btn btn-primary" :disabled="!phoneAppUrl.trim()" @click="openPhoneApp"><i class="fa-solid fa-arrow-up-right-from-square"></i> Aç</button>
-<button class="btn" :disabled="!phoneAppUrl.trim()" @click="copyPhoneApp"><i class="fa-solid fa-copy"></i> Kopyala</button>
-</div>
-<div v-if="phoneAppError" class="phone-alert"><b>{{ phoneAppError }}</b></div>
 </div>
 </div>
 <div v-if="tab === 'erisim'" class="card-grid">
@@ -243,58 +128,6 @@
 </div>
 </div>
 <div v-if="tab === 'modeller'" class="card-grid">
-<div class="card">
-<h3><i class="fa-solid fa-user-gear"></i> Hesap modeli ekle</h3>
-<p>Kendi API anahtarınla kendi modelini hesabına bağla. Anahtar yalnızca ana sunucuda şifreli saklanır, tarayıcıya geri dönmez. Model seçiliyken sohbetler bu sağlayıcı üzerinden yürür.</p>
-<template v-if="main.user">
-<div class="field">
-<label>Etiket</label>
-<input v-model="apLabel" placeholder="Örn. Kendi OpenAI hesabım" autocomplete="off" />
-</div>
-<div class="field">
-<label>Tür</label>
-<select v-model="apType" class="sel">
-<option value="openai">OpenAI uyumlu (OpenAI, Groq, Ollama, llama.cpp)</option>
-<option value="anthropic">Anthropic</option>
-</select>
-</div>
-<div class="field">
-<label>Adres</label>
-<input v-model="apBase" :placeholder="apType === 'anthropic' ? 'https://api.anthropic.com' : 'https://api.openai.com/v1'" autocomplete="off" />
-</div>
-<div class="field">
-<label>API anahtarı</label>
-<input v-model="apKey" type="password" placeholder="Yerel servislerde boş bırakılabilir" autocomplete="off" />
-</div>
-<div class="field">
-<label>Model adı</label>
-<input v-model="apModel" placeholder="Örn. gpt-4.1-mini ya da claude-sonnet-4-5" autocomplete="off" />
-</div>
-<div class="row">
-<button class="btn btn-primary" :disabled="main.providersBusy" @click="addAccountProvider"><i class="fa-solid fa-plus"></i> {{ main.providersBusy ? "Ekleniyor..." : "Hesaba ekle" }}</button>
-</div>
-</template>
-<p v-else class="appr-empty">Hesap modeli eklemek için Hesap bölümünden giriş yap.</p>
-</div>
-<div class="card card-wide">
-<h3><i class="fa-solid fa-user-shield"></i> Hesap modelleri</h3>
-<p>Seçili model tüm sohbetlerde kullanılır. Test bağlantıyı doğrular; Kullan seçili modeli etkinleştirir.</p>
-<div v-if="!main.user" class="appr-empty">Giriş yapılmadı.</div>
-<div v-else-if="!main.providers.length" class="appr-empty">Henüz hesap modeli yok. Soldan ekleyebilirsin.</div>
-<div v-for="p in main.providers" :key="p.id" class="pv-row">
-<span class="rail-dot" :class="p.selected ? 'is-on' : (p.status === 'active' ? '' : 'is-off')"></span>
-<div class="key-info">
-<div class="key-label">{{ p.label }}{{ p.selected ? " · seçili" : "" }}</div>
-<div class="key-sub">{{ p.type }} · {{ p.model }} · {{ p.base_url }}{{ p.has_key ? "" : " · anahtarsız" }}{{ p.last_test_at ? (p.last_test_ok ? " · test tamam" : " · test başarısız") : "" }}</div>
-</div>
-<button class="tbtn" :disabled="main.providersBusy" @click="testAccountProvider(p.id)"><i class="fa-solid fa-plug"></i> Test</button>
-<button v-if="!p.selected" class="tbtn" :disabled="main.providersBusy || p.status !== 'active'" @click="useAccountProvider(p.id)"><i class="fa-solid fa-check"></i> Kullan</button>
-<button v-else class="tbtn" :disabled="main.providersBusy" @click="releaseAccountProvider(p.id)"><i class="fa-solid fa-xmark"></i> Bırak</button>
-<button class="tbtn" :disabled="main.providersBusy" @click="removeAccountProvider(p.id)"><i class="fa-solid fa-trash"></i></button>
-</div>
-<div v-if="main.providerError" class="account-err">{{ main.providerError }}</div>
-<div v-if="main.providerNotice" class="account-ok">{{ main.providerNotice }}</div>
-</div>
 <div class="card">
 <h3><i class="fa-solid fa-plus"></i> Model ekle</h3>
 <p>OpenAI uyumlu servisler (OpenAI, Groq, Ollama, llama.cpp) ve Anthropic eklenir. Ollama için adres http://localhost:11434/v1, llama.cpp için http://localhost:8080/v1 yazılır, anahtar boş bırakılabilir.</p>
@@ -343,7 +176,7 @@
 <div v-if="tab === 'kutucuk'" class="card-grid">
 <div class="card">
 <h3><i class="fa-solid fa-plus"></i> Kutucuk ekle</h3>
-<p>Ana ekranın soluna veya sağına bilgi kutucuğu koyar. Athena'ya söyleyerek de ekletebilirsin.</p>
+<p>Ana ekranın soluna veya sağına bilgi kutucuğu koyar. {{ store.assistantName }} adındaki asistana söyleyerek de ekletebilirsin.</p>
 <div class="field">
 <label>Tür</label>
 <select v-model="wgType" class="sel">
@@ -462,118 +295,159 @@
 </div>
 </div>
 </div>
+<div v-if="tab === 'uzaktan'" class="card-grid">
+<div class="card card-wide">
+<h3><i class="fa-solid fa-mobile-screen-button"></i> Telefon bağlantısı</h3>
+<p>Mobil uygulamayı aç, Cihazlar bölümünden "Uzaktan kontrol" seçeneğine gir ve bu ekrandaki QR kodu okut. Eşleştirme kendiliğinden tamamlanır.</p>
+<div class="conn-row">
+<span class="rail-dot" :class="remoteOn ? 'is-on' : 'is-off'"></span>
+<span>{{ remoteLabel }}</span>
+</div>
+<div v-if="remote && remote.qr" style="margin-top:16px;display:flex;flex-wrap:wrap;gap:20px;align-items:center">
+<div style="background:#fff;padding:12px;border-radius:18px;line-height:0">
+<img :src="qrSrc" alt="Eşleştirme QR kodu" style="width:230px;height:230px;display:block;image-rendering:pixelated" />
+</div>
+<div style="min-width:200px">
+<div class="key-label">Eşleştirme kodu</div>
+<div style="font-size:34px;font-weight:700;letter-spacing:6px;margin:6px 0 10px">{{ remote.code }}</div>
+<div class="side-note">Kod {{ remote.expires_in > 0 ? Math.ceil(remote.expires_in / 60) + " dakika" : "kısa süre" }} geçerli. Telefon bağlanınca kendiliğinden yenilenir.</div>
+</div>
+</div>
+<div v-else-if="remote && remote.paired" style="margin-top:14px">
+<p class="side-note" style="margin:0 0 12px">Cihaz eşleşti. Bağlantı koptuğunda {{ store.assistantName }} kendiliğinden yeniden bağlanır.</p>
+<button class="btn" @click="addPhone"><i class="fa-solid fa-plus"></i> Yeni telefon ekle</button>
+</div>
+<div v-else-if="remote && remote.enabled" style="margin-top:14px">
+<p class="side-note">{{ remote.error || "Eşleştirme kodu hazırlanıyor..." }}</p>
+<button class="btn" @click="refreshRemote"><i class="fa-solid fa-rotate"></i> Yeniden dene</button>
+</div>
+<div v-else style="margin-top:14px">
+<p class="side-note">Uzaktan kontrol sunucusu bu sürümde kapalı.</p>
+</div>
+<div v-if="remote && remote.paired" style="margin-top:18px;border-top:1px solid rgba(148,163,184,.16);padding-top:14px">
+<div class="key-label" style="margin-bottom:10px">Ses paylaşımı</div>
+<button class="switch-row" :class="{ 'is-on': audioStatus.mic_allowed }" role="switch" :aria-checked="!!audioStatus.mic_allowed" @click="toggleRemoteAudio('mic')">
+<span class="switch-label">Bilgisayar mikrofonu <span class="rail-dot" :class="audioStatus.mic_active ? 'is-on' : 'is-off'"></span></span>
+<span class="switch"><span class="switch-knob"></span></span>
+</button>
+<button class="switch-row" :class="{ 'is-on': audioStatus.phone_allowed }" role="switch" :aria-checked="!!audioStatus.phone_allowed" @click="toggleRemoteAudio('phone')">
+<span class="switch-label">Telefon mikrofonu <span class="rail-dot" :class="audioStatus.phone_active ? 'is-on' : 'is-off'"></span></span>
+<span class="switch"><span class="switch-knob"></span></span>
+</button>
+<p class="side-note" style="margin-top:8px">{{ audioNote }}</p>
+</div>
+<div v-if="remote && remote.tailscale_ip" class="side-note" style="margin-top:12px">Bu bilgisayar {{ remote.tailscale_ip }} adresinde.</div>
+</div>
+</div>
 <div class="set-note">Değişiklikler anında uygulanır.</div>
 </div>
 </div>
 </div>
 </template>
 <script setup>
-import { computed, onMounted, ref, watch } from "vue";
-import { addEvent, addMemory, addProvider, addWidget, checkHealth, deleteEvent, deleteMemory, deleteProvider, deleteWidget, loadEvents, loadKeys, loadMemory, loadPhone, loadPlatform, loadProviders, loadWidgets, runIntegrationTest, saveChatModel, saveKeys, savePhone, saveToken, setView, speakText, store, testProvider, updateWidget } from "../api.js";
-import { main, mainActivateProvider, mainAddProvider, mainComputerStatus, mainDeactivateProvider, mainDeleteProvider, mainLinkComputer, mainLoadProviders, mainLogin, mainLogout, mainRefreshMe, mainRegister, mainTestProvider, mainUnlinkComputer, saveMainConfig } from "../mainapi.js";
+import { computed, onMounted, onUnmounted, ref, watch } from "vue";
+import { addEvent, addMemory, addProvider, addWidget, checkHealth, clearToken, deleteEvent, deleteMemory, deleteProvider, deleteWidget, fetchRemoteQR, loadEvents, loadKeys, loadMemory, loadPlatform, loadProviders, loadRemoteAudio, loadRemoteStatus, loadWidgets, lockApp, probeAuth, refreshRemotePair, runIntegrationTest, saveAssistantName, saveClapSetting, saveKeys, saveToken, setRemoteAudio, setView, speakText, store, testProvider, updateWidget } from "../api.js";
 const sections = [
   { id: "genel", label: "Genel", icon: "fa-solid fa-gear", group: "Genel" },
-  { id: "hesap", label: "Hesap", icon: "fa-solid fa-user", group: "Genel" },
-  { id: "phone", label: "Telefon", icon: "fa-solid fa-mobile-screen-button", group: "Genel" },
   { id: "erisim", label: "Erişim", icon: "fa-solid fa-shield-halved", group: "Genel" },
   { id: "modeller", label: "Modeller", icon: "fa-solid fa-layer-group", group: "Asistan" },
   { id: "hafiza", label: "Hafıza", icon: "fa-solid fa-brain", group: "Asistan" },
   { id: "kutucuk", label: "Kutucuklar", icon: "fa-solid fa-table-cells-large", group: "Asistan" },
-  { id: "takvim", label: "Takvim", icon: "fa-solid fa-calendar-days", group: "Asistan" }
+  { id: "takvim", label: "Takvim", icon: "fa-solid fa-calendar-days", group: "Asistan" },
+  { id: "uzaktan", label: "Uzaktan Kontrol", icon: "fa-solid fa-mobile-screen-button", group: "Cihazlar" }
 ];
 const setQuery = ref("");
-const mainUrl = ref(main.url || "");
-const mainClientId = ref(main.clientId || "");
-const mainClientSecret = ref(main.clientSecret || "");
-const authMode = ref("login");
-const authEmail = ref("");
-const authName = ref("");
-const authPassword = ref("");
-const computer = ref(null);
-const computerBusy = ref(false);
-const computerNotice = ref("");
-const computerError = ref("");
-const computerLinked = computed(() => !!(computer.value && computer.value.node && computer.value.server_id));
-const computerSameUser = computed(() => {
-  const linked = String((computer.value || {}).user_id || "");
-  const current = String((main.user || {}).id || "");
-  if (!linked || !current) return true;
-  return linked === current;
+const remote = ref(null);
+const audioStatus = ref({});
+const audioError = ref("");
+const qrSrc = ref("");
+const qrCode = ref("");
+let remoteTimer = 0;
+const remoteOn = computed(() => !!remote.value && !!remote.value.paired && remote.value.state === "online");
+const remoteLabel = computed(() => {
+  const r = remote.value || {};
+  if (!r.enabled) return "Uzaktan kontrol kapalı";
+  if (r.qr) return "Eşleştirme bekleniyor";
+  if (r.paired) return r.state === "online" ? "Telefon bağlı" : "Yeniden bağlanıyor...";
+  if (r.error) return r.error;
+  return "Bağlanıyor...";
 });
-async function loadComputer() {
-  try {
-    computer.value = await mainComputerStatus();
-    computerError.value = "";
-  } catch {
-    computer.value = null;
+async function loadRemote() {
+  const data = await loadRemoteStatus();
+  remote.value = data;
+  if (data && data.paired) {
+    const audio = await loadRemoteAudio();
+    if (audio) audioStatus.value = audio;
+  } else {
+    audioStatus.value = {};
+  }
+  const code = data && data.qr ? data.code : "";
+  if (code && (code !== qrCode.value || !qrSrc.value)) {
+    const url = await fetchRemoteQR();
+    if (url) {
+      if (qrSrc.value) URL.revokeObjectURL(qrSrc.value);
+      qrSrc.value = url;
+      qrCode.value = code;
+    }
+  } else if (!code && qrSrc.value) {
+    URL.revokeObjectURL(qrSrc.value);
+    qrSrc.value = "";
+    qrCode.value = "";
   }
 }
-async function linkComputer() {
-  computerBusy.value = true;
-  computerNotice.value = "";
-  computerError.value = "";
-  saveMainConfig({ url: mainUrl.value, clientId: mainClientId.value, clientSecret: mainClientSecret.value });
-  try {
-    const out = await mainLinkComputer();
-    computer.value = out || null;
-    computerNotice.value = "Bu bilgisayar hesaba bağlandı.";
-    await loadComputer();
-  } catch (err) {
-    computerError.value = err.message || "Bu bilgisayar hesaba bağlanamadı.";
-  } finally {
-    computerBusy.value = false;
-  }
+async function refreshRemote() {
+  await refreshRemotePair();
+  await loadRemote();
 }
-async function unlinkComputer() {
-  computerBusy.value = true;
-  computerNotice.value = "";
-  computerError.value = "";
-  try {
-    await mainUnlinkComputer();
-    computerNotice.value = "Bilgisayar bağlantısı kaldırıldı.";
-    await loadComputer();
-  } catch (err) {
-    computerError.value = err.message || "Bilgisayar bağlantısı kaldırılamadı.";
-  } finally {
-    computerBusy.value = false;
-  }
-}
-
-function saveMain() {
-  if (!mainUrl.value.trim()) {
-    main.error = "Sunucu adresi gerekli.";
+async function toggleRemoteAudio(kind) {
+  audioError.value = "";
+  const current = !!audioStatus.value[kind === "mic" ? "mic_allowed" : "phone_allowed"];
+  const result = await setRemoteAudio({ [kind]: !current });
+  if (!result.ok) {
+    audioError.value = result.error || "Ses ayarı kaydedilemedi.";
     return;
   }
-  saveMainConfig({ url: mainUrl.value, clientId: mainClientId.value, clientSecret: mainClientSecret.value });
-  main.notice = "Ana sunucu ayarları kaydedildi.";
-  main.error = "";
+  audioStatus.value = result;
 }
-async function submitAuth() {
-  const email = authEmail.value.trim();
-  const password = authPassword.value;
-  if (!email || !password) {
-    main.error = "E-posta ve şifre gerekli.";
-    return;
-  }
-  const out = authMode.value === "login"
-    ? await mainLogin(email, password)
-    : await mainRegister(email, password, authName.value.trim());
-  if (out) {
-    authEmail.value = "";
-    authName.value = "";
-    authPassword.value = "";
-    await loadComputer();
-  }
+const audioNote = computed(() => {
+  if (audioError.value) return audioError.value;
+  const a = audioStatus.value || {};
+  if (a.mic_error) return a.mic_error;
+  if (a.mic_active) return "Telefon şu anda bilgisayarın mikrofonunu canlı dinliyor.";
+  if (a.phone_active) return "Telefon mikrofonu bilgisayarda oynatılıyor.";
+  if (!a.mic_allowed && !a.phone_allowed) return "Kapalı. Telefondan gelen ses çalınmaz, bilgisayar mikrofonu paylaşılmaz.";
+  return "Ses yalnızca telefon bağlıyken ve senin izninle akar. ffmpeg kurulu olmalı.";
+});
+async function addPhone() {
+  await refreshRemotePair();
+  await loadRemote();
 }
-async function logout() {
-  if (computerLinked.value) {
-    try { await mainUnlinkComputer(); } catch {}
-  }
-  await mainLogout();
-  await loadComputer();
+function lockNow() { lockApp(); }
+function toggleClap() { saveClapSetting(!store.clap); }
+const nameDraft = ref(store.assistantName);
+const previewName = computed(() => {
+  const name = nameDraft.value.trim().replace(/\s+/g, " ").slice(0, 40);
+  return name || "Athena";
+});
+const nameDirty = computed(() => previewName.value !== store.assistantName);
+function saveName() {
+  saveAssistantName(nameDraft.value);
+  nameDraft.value = store.assistantName;
 }
-async function refreshAccount() {
-  await mainRefreshMe();
+function resetName() {
+  saveAssistantName("Athena");
+  nameDraft.value = store.assistantName;
+}
+watch(() => store.assistantName, (v) => { nameDraft.value = v; });
+const clapStateText = computed(() => {
+  if (store.clapState === "listening") return "Mikrofon dinleniyor — iki kez alkışla.";
+  if (store.clapState === "denied") return "Mikrofon izni verilmedi. Tarayıcıdan izin verip sayfayı yenile.";
+  if (store.clapState === "unsupported") return "Bu tarayıcı mikrofon erişimini desteklemiyor.";
+  return "Mikrofon başlatılıyor... sayfaya bir kez tıkla.";
+});
+async function wipeToken() {
+  clearToken();
+  await probeAuth();
 }
 const setGroups = computed(() => {
   const q = setQuery.value.trim().toLowerCase();
@@ -621,101 +495,6 @@ function netIcon(label) {
   if (l.includes("tailscale")) return "fa-solid fa-circle-nodes";
   if (l.includes("ağ") || l.includes("ag")) return "fa-solid fa-wifi";
   return "fa-solid fa-desktop";
-}
-const phone = computed(() => store.phone || {});
-const phoneHost = ref("");
-const phonePort = ref("8443");
-const phoneUrl = computed(() => phone.value.url || "");
-const phoneConnectUrl = computed(() => phone.value.connect_url || phoneUrl.value);
-const phoneAppUrl = ref(localStorage.getItem("athena.phone-app-url") || "");
-const phoneAppError = ref("");
-watch(phoneAppUrl, (v) => {
-  localStorage.setItem("athena.phone-app-url", v);
-  phoneAppError.value = "";
-});
-function normalizePhoneAppUrl(raw) {
-  const v = raw.trim();
-  if (!v) return "";
-  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(v)) return v;
-  return "https://" + v;
-}
-function openPhoneApp() {
-  const url = normalizePhoneAppUrl(phoneAppUrl.value);
-  if (!url || url === "https://") {
-    phoneAppError.value = "Geçerli bir adres gir.";
-    return;
-  }
-  phoneAppError.value = "";
-  try {
-    if (/^https?:\/\//i.test(url)) {
-      const opened = window.open(url, "_blank");
-      if (opened) opened.opener = null;
-      else window.location.href = url;
-    } else {
-      window.location.href = url;
-    }
-  } catch {
-    phoneAppError.value = "Adres açılamadı. Bağlantı şemasını kontrol et.";
-  }
-}
-async function copyPhoneApp() {
-  const url = normalizePhoneAppUrl(phoneAppUrl.value);
-  if (!url || url === "https://") return;
-  try {
-    await navigator.clipboard.writeText(url);
-    store.caption = "Telefon uygulaması adresi kopyalandı.";
-    return;
-  } catch {}
-  try {
-    const el = document.createElement("textarea");
-    el.value = url;
-    document.body.appendChild(el);
-    el.select();
-    document.execCommand("copy");
-    document.body.removeChild(el);
-    store.caption = "Telefon uygulaması adresi kopyalandı.";
-  } catch {}
-}
-const phoneStateLabel = computed(() => {
-  if (phone.value.active) return "HTTPS açık";
-  if (phone.value.error) return "Kurulum gerekli";
-  if (phone.value.mode === "off") return "HTTP";
-  return "Hazır değil";
-});
-watch(phone, (p) => {
-  if (!p) return;
-  phoneHost.value = p.host || p.magic_dns || "";
-  phonePort.value = p.port || "8443";
-}, { immediate: true });
-function fmtPhoneCert(ts) {
-  if (!ts) return "yok";
-  return new Date(ts * 1000).toLocaleDateString("tr-TR");
-}
-async function setPhoneMode(mode) {
-  await savePhone({ mode: mode, host: phoneHost.value.trim(), port: phonePort.value.trim() });
-}
-async function savePhoneSettings() {
-  await savePhone({ mode: phone.value.mode || "auto", host: phoneHost.value.trim(), port: phonePort.value.trim() });
-}
-async function retryPhone() {
-  await setPhoneMode(phone.value.mode || "auto");
-}
-async function copyPhone() {
-  if (!phoneConnectUrl.value) return;
-  try {
-    await navigator.clipboard.writeText(phoneConnectUrl.value);
-    store.caption = "Telefon bağlantısı kopyalandı.";
-    return;
-  } catch {}
-  try {
-    const el = document.createElement("textarea");
-    el.value = phoneConnectUrl.value;
-    document.body.appendChild(el);
-    el.select();
-    document.execCommand("copy");
-    document.body.removeChild(el);
-    store.caption = "Telefon bağlantısı kopyalandı.";
-  } catch {}
 }
 function goHome() { setView("home"); }
 const weekDays = ["Pzt", "Sal", "Çar", "Per", "Cum", "Cmt", "Paz"];
@@ -807,37 +586,6 @@ const pvBase = ref("");
 const pvKey = ref("");
 const pvModel = ref("");
 const pvSaving = ref(false);
-const apLabel = ref("");
-const apType = ref("openai");
-const apBase = ref("");
-const apKey = ref("");
-const apModel = ref("");
-async function addAccountProvider() {
-  if (!apModel.value.trim()) {
-    main.providerError = "Model adı gerekli.";
-    return;
-  }
-  const out = await mainAddProvider({ label: apLabel.value, type: apType.value, base_url: apBase.value, api_key: apKey.value, model: apModel.value });
-  if (out) {
-    apLabel.value = "";
-    apBase.value = "";
-    apKey.value = "";
-    apModel.value = "";
-  }
-}
-async function testAccountProvider(id) { await mainTestProvider(id); }
-async function useAccountProvider(id) {
-  const ok = await mainActivateProvider(id);
-  if (ok) saveChatModel("account");
-}
-async function releaseAccountProvider(id) {
-  const ok = await mainDeactivateProvider(id);
-  if (ok && store.chatModel === "account") saveChatModel("auto");
-}
-async function removeAccountProvider(id) {
-  const ok = await mainDeleteProvider(id);
-  if (ok && store.chatModel === "account" && !main.providerActiveId) saveChatModel("auto");
-}
 const wgType = ref("system");
 const wgSide = ref("left");
 const wgTitle = ref("");
@@ -928,25 +676,26 @@ async function clearKey(name) {
     restartNote.value = !!data.restart_required;
   }
 }
-function testVoice() { speakText("Athena hazır. Nasıl yardımcı olabilirim?"); }
+function testVoice() { speakText(store.assistantName + " hazır. Nasıl yardımcı olabilirim?"); }
 function addMem() {
   addMemory(memText.value);
   memText.value = "";
 }
 function delMem(id) { deleteMemory(id); }
-watch(tab, (v) => {
-  if (v === "phone") loadPhone();
-  if (v === "hesap") loadComputer();
-});
 onMounted(() => {
   loadKeys();
-  loadPhone();
   loadPlatform();
   loadMemory();
   loadProviders();
   loadWidgets();
   loadEvents();
-  loadComputer();
-  if (main.token) mainLoadProviders();
+  loadRemote();
+  remoteTimer = window.setInterval(loadRemote, 5000);
+});
+onUnmounted(() => {
+  if (remoteTimer) window.clearInterval(remoteTimer);
+  remoteTimer = 0;
+  if (qrSrc.value) URL.revokeObjectURL(qrSrc.value);
+  qrSrc.value = "";
 });
 </script>

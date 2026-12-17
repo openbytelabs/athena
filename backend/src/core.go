@@ -322,6 +322,49 @@ func PingHost(ctx context.Context, host string) (float64, error) {
 	return float64(total.Microseconds()) / float64(ok) / 1000.0, nil
 }
 
+var cpuUsageSample struct {
+	mu     sync.Mutex
+	total  float64
+	idle   float64
+	at     time.Time
+	value  float64
+	seeded bool
+}
+
+func sampleCPUPercent() float64 {
+	times, err := cpu.Times(false)
+	cpuUsageSample.mu.Lock()
+	defer cpuUsageSample.mu.Unlock()
+	if err != nil || len(times) == 0 {
+		return cpuUsageSample.value
+	}
+	t := times[0]
+	total := t.User + t.System + t.Idle + t.Nice + t.Iowait + t.Irq + t.Softirq + t.Steal
+	idle := t.Idle + t.Iowait
+	now := time.Now()
+	if cpuUsageSample.seeded && now.Sub(cpuUsageSample.at) < 250*time.Millisecond {
+		return cpuUsageSample.value
+	}
+	if cpuUsageSample.seeded {
+		deltaTotal := total - cpuUsageSample.total
+		deltaIdle := idle - cpuUsageSample.idle
+		if deltaTotal > 0 {
+			value := (deltaTotal - deltaIdle) / deltaTotal * 100
+			if value < 0 {
+				value = 0
+			} else if value > 100 {
+				value = 100
+			}
+			cpuUsageSample.value = value
+		}
+	}
+	cpuUsageSample.total = total
+	cpuUsageSample.idle = idle
+	cpuUsageSample.at = now
+	cpuUsageSample.seeded = true
+	return cpuUsageSample.value
+}
+
 func SystemSnapshotNow() SystemSnapshot {
 	snap := SystemSnapshot{
 		Timestamp: now(),
@@ -335,9 +378,7 @@ func SystemSnapshotNow() SystemSnapshot {
 	if cores, err := cpu.Counts(true); err == nil {
 		snap.CPUCores = cores
 	}
-	if usage, err := cpu.Percent(0, false); err == nil && len(usage) > 0 {
-		snap.CPUUsage = usage[0]
-	}
+	snap.CPUUsage = sampleCPUPercent()
 	if v, err := mem.VirtualMemory(); err == nil {
 		snap.RAMTotalGB = float64(v.Total) / (1024 * 1024 * 1024)
 		snap.RAMUsedGB = float64(v.Used) / (1024 * 1024 * 1024)
@@ -1684,10 +1725,16 @@ func resolveSandbox(p string) (string, error) {
 		if !insideRoot(abs, root) {
 			return "", fmt.Errorf("path outside allowed area")
 		}
+		if controlPathBlocked(abs) {
+			return "", fmt.Errorf("path is protected")
+		}
 		return abs, nil
 	}
 	if !insideRoot(real, rroot) {
 		return "", fmt.Errorf("path outside allowed area")
+	}
+	if controlPathBlocked(real) {
+		return "", fmt.Errorf("path is protected")
 	}
 	return real, nil
 }
@@ -1939,8 +1986,14 @@ func TakeScreenshot(ctx context.Context) (string, error) {
 		c := linuxcompat.ScreenshotCmd(path)
 		cmd = exec.CommandContext(ctx, c.Path, c.Args[1:]...)
 	} else if runtime.GOOS == "windows" {
-		cmd = exec.CommandContext(ctx, wincompat.PowerShell(), "-NoProfile", "-Command", wincompat.ScreenshotScript(path))
-		wincompat.HideWindow(cmd)
+		frame, err := wincompat.CaptureScreen(0, 0, "png")
+		if err != nil {
+			return "", fmt.Errorf("screenshot: %w", err)
+		}
+		if err := os.WriteFile(path, frame.Data, 0o600); err != nil {
+			return "", fmt.Errorf("screenshot: %w", err)
+		}
+		return path, nil
 	} else {
 		return "", fmt.Errorf("screenshot unsupported on %s", runtime.GOOS)
 	}
@@ -2124,7 +2177,7 @@ func SetClipboard(ctx context.Context, text string) (string, error) {
 	var cmd *exec.Cmd
 	switch runtime.GOOS {
 	case "windows":
-		cmd = exec.CommandContext(ctx, wincompat.PowerShell(), "-NoProfile", "-Command", "$i=[Console]::In.ReadToEnd(); Set-Clipboard -Value $i")
+		cmd = exec.CommandContext(ctx, wincompat.PowerShell(), "-NoProfile", "-Command", wincompat.ClipboardWriteScript())
 		wincompat.HideWindow(cmd)
 	case "linux":
 		c := linuxcompat.ClipboardWriteCmd()
@@ -2178,11 +2231,11 @@ func SendNotification(ctx context.Context, title, body string) (string, error) {
 func GetVolume() (string, error) {
 	switch runtime.GOOS {
 	case "windows":
-		b, err := wincompat.VolumeGetCmd().Output()
+		level, _, err := wincompat.VolumeState()
 		if err != nil {
 			return "", err
 		}
-		return "volume " + strings.TrimSpace(string(b)), nil
+		return fmt.Sprintf("volume %d", level), nil
 	case "linux":
 		b, err := linuxcompat.VolumeGetCmd().Output()
 		if err != nil {
@@ -2203,9 +2256,7 @@ func SetVolume(ctx context.Context, level int) (string, error) {
 	}
 	switch runtime.GOOS {
 	case "windows":
-		cmd := exec.CommandContext(ctx, wincompat.PowerShell(), "-NoProfile", "-Command", wincompat.VolumeSetScript(level))
-		wincompat.HideWindow(cmd)
-		if err := cmd.Run(); err != nil {
+		if err := wincompat.SetVolumeState(level, nil); err != nil {
 			return "", err
 		}
 		return fmt.Sprintf("volume %d", level), nil

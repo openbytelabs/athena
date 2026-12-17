@@ -32,7 +32,11 @@ func (s *Server) executeControlAction(ctx context.Context, action string, payloa
 		volumeCtx, cancelVolume := context.WithTimeout(ctx, 1200*time.Millisecond)
 		resp.Volume = controlVolumeRead(volumeCtx)
 		cancelVolume()
-		mediaCtx, cancelMedia := context.WithTimeout(ctx, 1200*time.Millisecond)
+		mediaTimeout := 1200 * time.Millisecond
+		if runtime.GOOS == "windows" {
+			mediaTimeout = 5 * time.Second
+		}
+		mediaCtx, cancelMedia := context.WithTimeout(ctx, mediaTimeout)
 		if req.Refresh {
 			resp.Media = controlMediaRead(mediaCtx)
 		} else {
@@ -59,7 +63,7 @@ func (s *Server) executeControlAction(ctx context.Context, action string, payloa
 			Quality int `json:"quality"`
 		}
 		_ = json.Unmarshal(payload, &req)
-		frame, err := controlFrameCapture(ctx, req.Width, req.Quality)
+		frame, err := controlFrameCapture(ctx, req.Width, req.Quality, false)
 		if err != nil {
 			return nil, err
 		}

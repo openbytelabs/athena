@@ -162,6 +162,7 @@ func main() {
 	}()
 
 	srv := NewServer(cfg, agent, monitor, sched, log)
+	srv.remote = newRemoteRuntime(log)
 	if mainClient != nil {
 		mainClient.control = srv.executeControlAction
 	}
@@ -209,6 +210,9 @@ func main() {
 	}()
 	mainCtx, mainCancel := context.WithCancel(context.Background())
 	defer mainCancel()
+	if srv.remote != nil {
+		srv.remote.start(mainCtx)
+	}
 	if mainClient != nil {
 		go mainClient.Start(mainCtx)
 	}
@@ -260,6 +264,9 @@ func main() {
 	log.Info("shutting down")
 
 	mainCancel()
+	if srv.remote != nil {
+		srv.remote.stop()
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = httpSrv.Shutdown(ctx)

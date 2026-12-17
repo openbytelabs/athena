@@ -79,12 +79,12 @@
 
     <div v-if="screenError || (status && !screenReady)" class="ctl-alert ctl-alert-tight">
       <b>Ekran kaydı izni</b>
-      <span>Sistem Ayarları > Gizlilik ve Güvenlik > Ekran Kaydı bölümünde Athena'ya izin ver, uygulamayı yeniden aç.</span>
+      <span>Sistem Ayarları > Gizlilik ve Güvenlik > Ekran Kaydı bölümünde bu uygulamaya izin ver, uygulamayı yeniden aç.</span>
       <button class="btn" @click="openSettings('screen')"><i class="fa-solid fa-arrow-up-right-from-square"></i> Ekran Kaydı</button>
     </div>
     <div v-if="status && !accessReady" class="ctl-alert ctl-alert-tight">
       <b>Erişilebilirlik izni</b>
-      <span>Fare, touchpad, klavye ve metin yazma için Sistem Ayarları > Gizlilik ve Güvenlik > Erişilebilirlik bölümünde Athena'ya izin ver.</span>
+      <span>Fare, touchpad, klavye ve metin yazma için Sistem Ayarları > Gizlilik ve Güvenlik > Erişilebilirlik bölümünde bu uygulamaya izin ver.</span>
       <button class="btn" @click="openSettings('accessibility')"><i class="fa-solid fa-arrow-up-right-from-square"></i> Erişilebilirlik</button>
     </div>
   </section>

@@ -145,8 +145,9 @@ func PlatformInfo() Platform {
 
 func ShellExec(ctx context.Context, cmdStr string) *exec.Cmd {
 	if runtime.GOOS == "windows" {
-		cmd := exec.CommandContext(ctx, "cmd", "/C", cmdStr)
+		cmd := exec.CommandContext(ctx, "cmd")
 		wincompat.HideWindow(cmd)
+		wincompat.SetCmdLine(cmd, `cmd /C chcp 65001 >nul & `+cmdStr)
 		return cmd
 	}
 	return exec.CommandContext(ctx, "sh", "-c", cmdStr)

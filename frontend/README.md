@@ -51,7 +51,7 @@ DELETE /api/calendar/{id}
 GET /api/weather
 GET /api/dir
 
-Sunucuda ATHENA_API_TOKEN tanımlıysa Ayarlar bölümüne erişim anahtarını gir. Anahtar tarayıcıda saklanır ve isteklere X-Api-Key başlığı olarak eklenir.
+Sunucuda ATHENA_API_TOKEN tanımlıysa açılışta çıkan kilit ekranına erişim anahtarını gir. Anahtar tarayıcıda saklanır ve isteklere X-Api-Key başlığı olarak eklenir; Ayarlar Genel bölümünden değiştirilebilir veya kilitlenebilir.
 
 ## Yetenekler
 
@@ -67,10 +67,13 @@ Erişim modu Ayarlardan veya sohbet kutusunun yanındaki düğmelerden seçilir:
 
 Seslendirme çevrimdışıyken açık kaynak Piper fahrettin erkek sesiyle yapılır, çevrimiçiyken Edge Ahmet sesine düşer. Ses her zaman aynı tonda kalır.
 
+Ayarlar Genel bölümünden açılan "Alkışla açma" ile mikrofon iki kez alkış dinler; ikinci alkışta Athena ana ekranda konuşma moduna geçer. Kayıt sırasında konuşman sustuğunda (yaklaşık 1,3 saniye sessizlik) mesaj otomatik gönderilir, tekrar basmaya gerek kalmaz; 12 saniye ses algılanmazsa kayıt atılır. Yanıt hazırlanırken ve seslendirilirken alkış dinleyici sessize alınır.
+
 ## Yapı
 
 src/App.vue kabuk ve gezinme
 src/components/AthenaOrb.vue ses tepkili animasyon
+src/components/Gate.vue erişim anahtarı kilit ekranı
 src/components/VoiceBar.vue mikrofon kaydı
 src/components/ChatPanel.vue sohbet
 src/components/ApprovalPanel.vue onaylar

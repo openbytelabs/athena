@@ -33,6 +33,7 @@ type Server struct {
 	up            websocket.Upgrader
 	lim           *rateLimiter
 	phone         phoneRuntime
+	remote        *remoteRuntime
 	routesHandler http.Handler
 	accMu         sync.RWMutex
 	accURLs       []string
@@ -255,6 +256,13 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("/api/control/files/download", s.handleControlDownload)
 	mux.HandleFunc("/api/control/files/send", s.handleControlSend)
 	mux.HandleFunc("/api/phone", s.handlePhone)
+	mux.HandleFunc("/api/remote/status", s.remoteStatus)
+	mux.HandleFunc("/api/remote/pair", s.remotePair)
+	mux.HandleFunc("/api/remote/qr", s.remoteQR)
+	mux.HandleFunc("/api/remote/audio/status", s.handleRemoteAudioStatus)
+	mux.HandleFunc("/api/remote/audio/policy", s.handleRemoteAudioPolicy)
+	mux.HandleFunc("/api/remote/audio/chunk", s.handleRemoteMicChunk)
+	mux.HandleFunc("/api/remote/audio/phone", s.handleRemotePhoneAudio)
 	mux.HandleFunc("/api/main", s.handleMainStatus)
 	mux.HandleFunc("/api/main/link", s.handleMainLink)
 	mux.HandleFunc("/api/main/unlink", s.handleMainUnlink)
@@ -441,6 +449,8 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		Model            string    `json:"model"`
 		Provider         *Provider `json:"provider"`
 		SuppressSchedule bool      `json:"suppress_schedule"`
+		Latitude         float64   `json:"latitude"`
+		Longitude        float64   `json:"longitude"`
 	}
 	if !decodeJSON(w, r, 32<<10, &req) {
 		return
@@ -454,7 +464,14 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	s.log.Info("chat", "session", req.Session, "message", logClean(req.Message))
 	ctx, cancel := context.WithTimeout(r.Context(), 150*time.Second)
 	defer cancel()
-	reply, err := s.agent.RunWithOptions(ctx, req.Session, req.Message, req.Model, normalizeRequestProvider(req.Provider), RunOptions{SuppressSchedule: req.SuppressSchedule})
+	hasLocation := req.Latitude >= -90 && req.Latitude <= 90 && req.Longitude >= -180 && req.Longitude <= 180 && (req.Latitude != 0 || req.Longitude != 0)
+	opts := RunOptions{
+		SuppressSchedule: req.SuppressSchedule,
+		Latitude:         req.Latitude,
+		Longitude:        req.Longitude,
+		HasLocation:      hasLocation,
+	}
+	reply, err := s.agent.RunWithOptions(ctx, req.Session, req.Message, req.Model, normalizeRequestProvider(req.Provider), opts)
 	if err != nil {
 		s.log.Error("chat agent failed", "err", err)
 		writeErr(w, 500, "assistant unavailable")

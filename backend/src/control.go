@@ -21,6 +21,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	wincompat "athena/backend/windows"
 )
 
 type controlScreenInfo struct {
@@ -202,6 +204,12 @@ func controlPermissionsRead(ctx context.Context, refresh bool) controlPermission
 			ScreenStatus:    value.ScreenStatus,
 		}
 	}
+	if runtime.GOOS == "windows" {
+		return controlPermissions{
+			Accessibility:   true,
+			ScreenRecording: true,
+		}
+	}
 	return controlPermissions{
 		Accessibility:   macAccessibilityTrusted(ctx),
 		ScreenRecording: macScreenPermission(ctx, refresh),
@@ -301,6 +309,13 @@ func macScreenInfo(ctx context.Context) (controlScreenInfo, error) {
 }
 
 func controlVolumeRead(ctx context.Context) controlVolumeInfo {
+	if runtime.GOOS == "windows" {
+		level, muted, err := wincompat.VolumeState()
+		if err != nil {
+			return controlVolumeInfo{}
+		}
+		return controlVolumeInfo{Level: level, Muted: muted}
+	}
 	if runtime.GOOS != "darwin" {
 		out, err := GetVolume()
 		if err != nil {
@@ -330,6 +345,9 @@ func controlVolumeSet(ctx context.Context, level int, muted *bool) error {
 	if level < 0 || level > 100 {
 		return fmt.Errorf("ses seviyesi 0-100 arasında olmalı")
 	}
+	if runtime.GOOS == "windows" {
+		return wincompat.SetVolumeState(level, muted)
+	}
 	if runtime.GOOS != "darwin" {
 		if _, err := SetVolume(ctx, level); err != nil {
 			return err
@@ -352,6 +370,9 @@ func controlVolumeSet(ctx context.Context, level int, muted *bool) error {
 }
 
 func controlProcessRunning(ctx context.Context, name string) bool {
+	if runtime.GOOS == "windows" {
+		return wincompat.ProcessRunning(name)
+	}
 	if runtime.GOOS == "darwin" || runtime.GOOS == "linux" {
 		return exec.CommandContext(ctx, "pgrep", "-x", name).Run() == nil
 	}
@@ -362,6 +383,12 @@ func controlMediaApp(ctx context.Context) string {
 	if controlProcessRunning(ctx, "Spotify") {
 		return "Spotify"
 	}
+	if runtime.GOOS == "windows" {
+		if controlProcessRunning(ctx, "AppleMusic") || controlProcessRunning(ctx, "Music") {
+			return "Music"
+		}
+		return ""
+	}
 	if controlProcessRunning(ctx, "Music") {
 		return "Music"
 	}
@@ -369,8 +396,15 @@ func controlMediaApp(ctx context.Context) string {
 }
 
 func controlMediaPlaceholder(ctx context.Context) controlMediaInfo {
+	if runtime.GOOS == "windows" {
+		app := controlMediaApp(ctx)
+		if app == "" {
+			return controlMediaInfo{Hint: "Spotify veya Music açık değil."}
+		}
+		return controlMediaInfo{Available: true, Source: app, Hint: "Parça bilgisi için Yenile'ye bas."}
+	}
 	if runtime.GOOS != "darwin" {
-		return controlMediaInfo{Hint: "Medya kontrolü şimdilik yalnızca macOS üzerinde çalışıyor."}
+		return controlMediaInfo{Hint: "Medya kontrolü şimdilik macOS ve Windows üzerinde çalışıyor."}
 	}
 	app := controlMediaApp(ctx)
 	if app == "" {
@@ -380,8 +414,11 @@ func controlMediaPlaceholder(ctx context.Context) controlMediaInfo {
 }
 
 func controlMediaRead(ctx context.Context) controlMediaInfo {
+	if runtime.GOOS == "windows" {
+		return controlMediaReadWindows(ctx)
+	}
 	if runtime.GOOS != "darwin" {
-		return controlMediaInfo{Hint: "Medya kontrolü şimdilik yalnızca macOS üzerinde çalışıyor."}
+		return controlMediaInfo{Hint: "Medya kontrolü şimdilik macOS ve Windows üzerinde çalışıyor."}
 	}
 	app := controlMediaApp(ctx)
 	if app == "" {
@@ -416,7 +453,85 @@ end tell`
 	return info
 }
 
+func parseWindowsMedia(text string) (controlMediaInfo, bool) {
+	text = strings.TrimSpace(strings.TrimPrefix(text, "\ufeff"))
+	if text == "" {
+		return controlMediaInfo{}, false
+	}
+	parts := strings.Split(text, "\x1f")
+	info := controlMediaInfo{Available: true}
+	if len(parts) > 0 {
+		info.Title = strings.TrimSpace(parts[0])
+	}
+	if len(parts) > 1 {
+		info.Artist = strings.TrimSpace(parts[1])
+	}
+	if len(parts) > 2 {
+		info.State = strings.ToLower(strings.TrimSpace(parts[2]))
+	}
+	if len(parts) > 3 {
+		info.Source = strings.TrimSpace(parts[3])
+	}
+	if info.Source == "" {
+		info.Source = "Spotify"
+	}
+	info.Playing = info.State == "playing"
+	if info.Title == "" {
+		info.Hint = "Çalan parça yok."
+	}
+	return info, true
+}
+
+func controlMediaReadWindows(ctx context.Context) controlMediaInfo {
+	cctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	out, err := wincompat.MediaReadCmd(cctx).Output()
+	if err == nil {
+		if info, ok := parseWindowsMedia(string(out)); ok {
+			return info
+		}
+	}
+	app := controlMediaApp(ctx)
+	if app == "" {
+		return controlMediaInfo{Hint: "Spotify veya Music açık değil."}
+	}
+	return controlMediaInfo{Available: true, Source: app, Hint: "Parça bilgisi okunamadı."}
+}
+
+func controlMediaActionWindows(ctx context.Context, action string) (controlMediaInfo, error) {
+	action = strings.ToLower(strings.TrimSpace(action))
+	switch action {
+	case "play_pause", "play", "pause", "next", "previous":
+	default:
+		return controlMediaInfo{}, fmt.Errorf("geçersiz medya işlemi")
+	}
+	cctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	out, err := wincompat.MediaActionCmd(cctx, action).Output()
+	cancel()
+	if err == nil {
+		if info, ok := parseWindowsMedia(string(out)); ok {
+			return info, nil
+		}
+	}
+	app := controlMediaApp(ctx)
+	if app == "" {
+		return controlMediaInfo{}, fmt.Errorf("Spotify veya Music açık değil")
+	}
+	if keyErr := wincompat.MediaKey(action); keyErr != nil {
+		return controlMediaInfo{}, keyErr
+	}
+	time.Sleep(180 * time.Millisecond)
+	info := controlMediaReadWindows(ctx)
+	if info.Available {
+		return info, nil
+	}
+	return controlMediaInfo{Available: true, Source: app, Hint: "Medya komutu gönderildi."}, nil
+}
+
 func controlMediaAction(ctx context.Context, action string) (controlMediaInfo, error) {
+	if runtime.GOOS == "windows" {
+		return controlMediaActionWindows(ctx, action)
+	}
 	if runtime.GOOS != "darwin" {
 		return controlMediaInfo{}, fmt.Errorf("medya kontrolü bu sistemde desteklenmiyor")
 	}
@@ -457,20 +572,41 @@ func controlPower(ctx context.Context, action string, confirm bool) (string, err
 		}
 		return "Ekran kilitlendi.", nil
 	case "sleep":
-		if runtime.GOOS != "darwin" {
+		switch runtime.GOOS {
+		case "darwin":
+			return controlAppleScriptPower(ctx, `tell application "System Events" to sleep`, "Bilgisayar uyku moduna geçirilemedi")
+		case "windows":
+			if err := wincompat.Sleep(); err != nil {
+				return "", err
+			}
+			return "Bilgisayar uyku moduna geçiriliyor.", nil
+		default:
 			return "", fmt.Errorf("uyku modu bu sistemde desteklenmiyor")
 		}
-		return controlAppleScriptPower(ctx, `tell application "System Events" to sleep`, "Bilgisayar uyku moduna geçirilemedi")
 	case "restart":
-		if runtime.GOOS != "darwin" {
+		switch runtime.GOOS {
+		case "darwin":
+			return controlAppleScriptPower(ctx, `tell application "System Events" to restart`, "Yeniden başlatma isteği gönderilemedi")
+		case "windows":
+			if err := wincompat.Restart(); err != nil {
+				return "", err
+			}
+			return "Bilgisayar yeniden başlatılıyor.", nil
+		default:
 			return "", fmt.Errorf("yeniden başlatma bu sistemde desteklenmiyor")
 		}
-		return controlAppleScriptPower(ctx, `tell application "System Events" to restart`, "Yeniden başlatma isteği gönderilemedi")
 	case "shutdown":
-		if runtime.GOOS != "darwin" {
+		switch runtime.GOOS {
+		case "darwin":
+			return controlAppleScriptPower(ctx, `tell application "System Events" to shut down`, "Kapatma isteği gönderilemedi")
+		case "windows":
+			if err := wincompat.Shutdown(); err != nil {
+				return "", err
+			}
+			return "Bilgisayar kapatılıyor.", nil
+		default:
 			return "", fmt.Errorf("kapatma bu sistemde desteklenmiyor")
 		}
-		return controlAppleScriptPower(ctx, `tell application "System Events" to shut down`, "Kapatma isteği gönderilemedi")
 	default:
 		return "", fmt.Errorf("geçersiz güç işlemi")
 	}
@@ -489,6 +625,9 @@ func controlAppleScriptPower(ctx context.Context, script, message string) (strin
 }
 
 func controlMouse(ctx context.Context, req controlMouseRequest) (string, error) {
+	if runtime.GOOS == "windows" {
+		return wincompat.Mouse(req.Action, req.X, req.Y, req.DX, req.DY, req.Delta)
+	}
 	if runtime.GOOS != "darwin" {
 		return "", fmt.Errorf("fare kontrolü bu sistemde desteklenmiyor")
 	}
@@ -713,6 +852,9 @@ func controlSendKeyCode(ctx context.Context, code int, modifiers []string) (stri
 }
 
 func controlPressKey(ctx context.Context, key string, modifiers []string) (string, error) {
+	if runtime.GOOS == "windows" {
+		return wincompat.KeyPress(key, modifiers)
+	}
 	if runtime.GOOS != "darwin" {
 		return "", fmt.Errorf("klavye kontrolü bu sistemde desteklenmiyor")
 	}
@@ -760,6 +902,9 @@ func controlPressKey(ctx context.Context, key string, modifiers []string) (strin
 }
 
 func controlTypeText(ctx context.Context, text string) (string, error) {
+	if runtime.GOOS == "windows" {
+		return wincompat.TypeText(text)
+	}
 	if runtime.GOOS != "darwin" {
 		return "", fmt.Errorf("metin yazma bu sistemde desteklenmiyor")
 	}
@@ -778,7 +923,7 @@ func controlTypeText(ctx context.Context, text string) (string, error) {
 	return "Metin etkin uygulamaya yazıldı.", nil
 }
 
-func controlFrameCapture(ctx context.Context, width, quality int) (controlFrame, error) {
+func controlFrameCapture(ctx context.Context, width, quality int, fresh bool) (controlFrame, error) {
 	if width <= 0 {
 		width = 960
 	}
@@ -798,16 +943,18 @@ func controlFrameCapture(ctx context.Context, width, quality int) (controlFrame,
 		quality = 90
 	}
 	key := fmt.Sprintf("%d:%d", width, quality)
-	controlFrameCache.Lock()
-	if controlFrameCache.key == key && time.Since(controlFrameCache.at) < 700*time.Millisecond {
-		frame := controlFrameCache.frame
+	if !fresh {
+		controlFrameCache.Lock()
+		if controlFrameCache.key == key && time.Since(controlFrameCache.at) < 700*time.Millisecond {
+			frame := controlFrameCache.frame
+			controlFrameCache.Unlock()
+			return frame, nil
+		}
 		controlFrameCache.Unlock()
-		return frame, nil
 	}
-	controlFrameCache.Unlock()
 	controlFrameCache.Lock()
 	defer controlFrameCache.Unlock()
-	if controlFrameCache.key == key && time.Since(controlFrameCache.at) < 700*time.Millisecond {
+	if !fresh && controlFrameCache.key == key && time.Since(controlFrameCache.at) < 700*time.Millisecond {
 		return controlFrameCache.frame, nil
 	}
 	cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
@@ -860,6 +1007,12 @@ func controlFrameCapture(ctx context.Context, width, quality int) (controlFrame,
 			}
 			frame = controlFrame{Data: data, MIME: "image/jpeg"}
 		}
+	} else if runtime.GOOS == "windows" {
+		shot, err := wincompat.CaptureScreen(width, quality, "jpeg")
+		if err != nil {
+			return controlFrame{}, err
+		}
+		frame = controlFrame{Data: shot.Data, MIME: shot.MIME, ScreenW: shot.ScreenW, ScreenH: shot.ScreenH, FrameW: shot.FrameW, FrameH: shot.FrameH}
 	} else {
 		shot, err := TakeScreenshot(cctx)
 		if err != nil {
@@ -1010,6 +1163,84 @@ func controlInbox() string {
 	return filepath.Join(sandboxRoot(), "AthenaAktarim")
 }
 
+var controlProtectedSegments = map[string]bool{
+	".ssh": true, ".gnupg": true, ".aws": true, ".azure": true, ".kube": true,
+	".docker": true, ".password-store": true, ".local/share/keyrings": true,
+	"library/keychains": true, "appdata/roaming/microsoft/credentials": true,
+	"appdata/local/microsoft/credentials": true, "appdata/roaming/microsoft/protect": true,
+	".config/gcloud": true, ".config/gh": true, ".config/op": true, ".config/sops": true,
+	"ntuser.dat": true, "system32": true, "windows": true, "program files": true,
+	"program files (x86)": true, "programdata": true,
+}
+
+func controlPathBlocked(full string) bool {
+	root := sandboxRoot()
+	rel, err := filepath.Rel(root, full)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+		return true
+	}
+	rel = filepath.ToSlash(strings.ToLower(rel))
+	if rel == "." {
+		return false
+	}
+	if controlProtectedSegments[rel] {
+		return true
+	}
+	for segment := range controlProtectedSegments {
+		if strings.HasPrefix(rel, segment+"/") {
+			return true
+		}
+	}
+	parts := strings.Split(rel, "/")
+	for i := range parts {
+		if controlProtectedSegments[strings.Join(parts[:i+1], "/")] {
+			return true
+		}
+	}
+	return false
+}
+
+func controlDeletePath(path string, recursive, confirm bool) (string, error) {
+	if !confirm {
+		return "", fmt.Errorf("silmek için onay gerekli")
+	}
+	full, err := resolveSandbox(path)
+	if err != nil {
+		return "", err
+	}
+	root := sandboxRoot()
+	if full == root || full == controlInbox() {
+		return "", fmt.Errorf("bu klasör silinemez")
+	}
+	st, err := os.Stat(full)
+	if err != nil {
+		return "", err
+	}
+	if st.IsDir() {
+		entries, err := os.ReadDir(full)
+		if err != nil {
+			return "", err
+		}
+		if len(entries) > 0 && !recursive {
+			return "", fmt.Errorf("klasör dolu; silmek için onayı ve klasör seçeneğini işaretle")
+		}
+		if recursive {
+			if err := os.RemoveAll(full); err != nil {
+				return "", err
+			}
+			return filepath.Base(full) + " klasörü silindi.", nil
+		}
+		if err := os.Remove(full); err != nil {
+			return "", err
+		}
+		return filepath.Base(full) + " klasörü silindi.", nil
+	}
+	if err := os.Remove(full); err != nil {
+		return "", err
+	}
+	return filepath.Base(full) + " silindi.", nil
+}
+
 func controlDefaultDir() string {
 	inbox := controlInbox()
 	if err := os.MkdirAll(inbox, 0755); err == nil {
@@ -1054,7 +1285,11 @@ func controlFilesList(path string) (controlFileList, error) {
 		if strings.HasPrefix(name, ".") {
 			continue
 		}
-		entry := controlFileEntry{Name: name, Path: filepath.Join(full, name), Dir: e.IsDir()}
+		child := filepath.Join(full, name)
+		if controlPathBlocked(child) {
+			continue
+		}
+		entry := controlFileEntry{Name: name, Path: child, Dir: e.IsDir()}
 		if info, ierr := e.Info(); ierr == nil {
 			if !entry.Dir {
 				entry.Size = info.Size()
@@ -1473,7 +1708,11 @@ func (s *Server) handleControlStatus(w http.ResponseWriter, r *http.Request) {
 	volumeCtx, cancelVolume := context.WithTimeout(ctx, 1200*time.Millisecond)
 	resp.Volume = controlVolumeRead(volumeCtx)
 	cancelVolume()
-	mediaCtx, cancelMedia := context.WithTimeout(ctx, 1200*time.Millisecond)
+	mediaTimeout := 1200 * time.Millisecond
+	if runtime.GOOS == "windows" {
+		mediaTimeout = 5 * time.Second
+	}
+	mediaCtx, cancelMedia := context.WithTimeout(ctx, mediaTimeout)
 	if refresh {
 		resp.Media = controlMediaRead(mediaCtx)
 	} else {
@@ -1483,6 +1722,10 @@ func (s *Server) handleControlStatus(w http.ResponseWriter, r *http.Request) {
 	screenCtx, cancelScreen := context.WithTimeout(ctx, 1200*time.Millisecond)
 	if info, err := macScreenInfo(screenCtx); err == nil {
 		resp.Screen = info
+	} else if runtime.GOOS == "windows" {
+		if sw, sh, winErr := wincompat.ScreenInfo(); winErr == nil {
+			resp.Screen = controlScreenInfo{Width: sw, Height: sh, Scale: 1}
+		}
 	}
 	cancelScreen()
 	permCtx, cancelPerm := context.WithTimeout(ctx, 6*time.Second)
@@ -1506,7 +1749,7 @@ func (s *Server) handleControlScreen(w http.ResponseWriter, r *http.Request) {
 	}
 	width, _ := strconv.Atoi(strings.TrimSpace(r.URL.Query().Get("width")))
 	quality, _ := strconv.Atoi(strings.TrimSpace(r.URL.Query().Get("quality")))
-	frame, err := controlFrameCapture(r.Context(), width, quality)
+	frame, err := controlFrameCapture(r.Context(), width, quality, false)
 	if err != nil {
 		writeErr(w, 503, err.Error())
 		return

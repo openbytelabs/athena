@@ -67,7 +67,7 @@
 <span class="status-dot"></span>
 <span>{{ statusLabel }}</span>
 </div>
-<VoiceBar />
+<VoiceBar ref="voiceRef" />
 </div>
 <div class="stage-chat">
 <ChatPanel />
@@ -81,7 +81,7 @@
 <h1 class="panel-title">Sohbet</h1>
 <p class="panel-sub">Yaz ya da mikrofona basıp konuş.</p>
 </div>
-<VoiceBar />
+<VoiceBar ref="voiceRef" />
 </div>
 <ChatPanel />
 </div>
@@ -108,17 +108,16 @@
 </main>
 <div class="top-right">
 <button class="pill-btn approve-btn" @click="go('approvals')"><i class="fa-solid fa-check-double"></i> Onaylar{{ pendingCount ? " (" + pendingCount + ")" : "" }}</button>
-<button class="pill-btn call-btn" @click="openCalls"><i class="fa-solid fa-phone"></i> Çağrı</button>
 <span v-if="platformLabel" class="pill-btn os-btn" :title="platformTitle"><i :class="platformIcon"></i> {{ platformLabel }}</span>
 <button class="icon-btn" @click="menuOpen = !menuOpen" aria-label="Menü"><i :class="menuOpen ? 'fa-solid fa-xmark' : 'fa-solid fa-bars'"></i></button>
 </div>
 <aside class="side-panel" :class="{ 'is-open': menuOpen }">
 <div class="sp-brand">
-<span class="sp-logo"><img :src="logoUrl" alt="" /><span class="sp-name">Project Athena</span></span>
+<span class="sp-logo"><img :src="logoUrl" alt="" /><span class="sp-name">{{ store.project }}</span></span>
 <button class="sp-close" @click="menuOpen = false" aria-label="Kapat"><i class="fa-solid fa-xmark"></i></button>
 </div>
 <div class="side-panel-body">
-<button class="sp-item" @click="openAccount"><i class="fa-solid fa-user"></i> {{ main.user ? (main.user.name || main.user.email) : "Hesap / Giriş" }}</button>
+<button class="sp-item" @click="lockNow"><i class="fa-solid fa-lock"></i> Kilitle</button>
 <button class="sp-item" @click="startNew"><i class="fa-solid fa-pen"></i> Yeni Sohbet</button>
 <button class="sp-item" @click="searchOpen = !searchOpen"><i class="fa-solid fa-magnifying-glass"></i> Ara</button>
 <input v-if="searchOpen" v-model="query" class="sp-search" placeholder="Sohbet ve klasör ara..." autocomplete="off" />
@@ -165,13 +164,13 @@
 </div>
 </aside>
 <div class="edge-line" :class="{ 'is-live': live }"></div>
+<Gate v-if="store.gate !== 'open'" />
 <MailBox />
 <DescriptionBox />
-<CallCenter />
 <div class="boot-splash" :class="{ 'is-done': store.booted }">
 <div class="boot-content">
-<div class="boot-logo"><img :src="logoUrl" alt="Project Athena" /></div>
-<div class="boot-mark">Project Athena</div>
+<div class="boot-logo"><img :src="logoUrl" :alt="store.project" /></div>
+<div class="boot-mark">{{ store.project }}</div>
 <div class="boot-bar"><span></span></div>
 <div class="boot-text">{{ store.connected ? "Bağlantı hazır" : "Sunucuya bağlanılıyor..." }}</div>
 </div>
@@ -179,21 +178,22 @@
 </div>
 </template>
 <script setup>
-import { computed, onMounted, onUnmounted, ref, watch } from "vue";
-import { checkHealth, deleteFolder, deleteSession, deleteWidget, fetchDir, fetchWeather, fetchWeatherCoords, loadApprovals, loadEvents, loadFolders, loadKeys, loadMemory, loadPlatform, loadProviders, loadSessions, loadSystem, loadWidgets, newSession, openSession, setView, store, updateWidget, addFolder, setSessionFolder } from "./api.js";
-import { main, mainEnsureSession, mainLoadProviders, mainRefreshMe, openCallPanel, startIncomingPolling } from "./mainapi.js";
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
+import { checkHealth, deleteFolder, deleteSession, deleteWidget, fetchDir, fetchWeather, fetchWeatherCoords, loadApprovals, loadEvents, loadFolders, loadKeys, loadMemory, loadPlatform, loadProviders, loadSessions, loadSystem, loadWidgets, newSession, openSession, probeAuth, lockApp, setView, store, updateWidget, addFolder, setSessionFolder } from "./api.js";
+import { startClapListener, stopClapListener } from "./clap.js";
 import ApprovalPanel from "./components/ApprovalPanel.vue";
-import CallCenter from "./components/CallCenter.vue";
 import AthenaOrb from "./components/AthenaOrb.vue";
 import ChatPanel from "./components/ChatPanel.vue";
 import ControlPanel from "./components/ControlPanel.vue";
 import DescriptionBox from "./components/DescriptionBox.vue";
+import Gate from "./components/Gate.vue";
 import GamesPanel from "./components/GamesPanel.vue";
 import MailBox from "./components/MailBox.vue";
 import SettingsBar from "./components/SettingsBar.vue";
 import VoiceBar from "./components/VoiceBar.vue";
 import logoUrl from "../athena-logo.png";
 const orbRef = ref(null);
+const voiceRef = ref(null);
 const menuOpen = ref(false);
 const views = [
   { id: "home", view: "home", name: "Ev", short: "Ev", icon: "fa-solid fa-house" },
@@ -217,6 +217,15 @@ function navActive(v) {
   if (v.id === "settings") return store.view === "settings" && store.settingsTab !== "takvim" && store.settingsTab !== "hafiza" && store.settingsTab !== "kutucuk";
   return store.view === v.view;
 }
+function applyTitle() {
+  if (store.view === "settings" && store.settingsTab && store.settingsTab !== "genel") {
+    const v = views.find((x) => x.tab === store.settingsTab);
+    document.title = (v ? v.name : "Ayarlar") + " · " + store.project;
+    return;
+  }
+  const labels = { home: store.project, chat: "Sohbet · " + store.project, approvals: "Onaylar · " + store.project, settings: "Ayarlar · " + store.project, games: "Oyunlar · " + store.project, control: "Kontrol · " + store.project };
+  document.title = labels[store.view] || store.project;
+}
 function navGo(v) {
   if (!v.tab) {
     if (v.id === "settings") store.settingsTab = "genel";
@@ -226,7 +235,7 @@ function navGo(v) {
   store.settingsTab = v.tab;
   setView("settings");
   menuOpen.value = false;
-  document.title = v.name + " · Project Athena";
+  applyTitle();
 }
 const widgetData = ref({});
 const clock = ref("");
@@ -405,11 +414,9 @@ function fmtTime(ts) {
 function go(v) {
   setView(v);
   menuOpen.value = false;
-  const labels = { home: "Project Athena", chat: "Sohbet · Project Athena", approvals: "Onaylar · Project Athena", settings: "Ayarlar · Project Athena", games: "Oyunlar · Project Athena", control: "Kontrol · Project Athena" };
-  document.title = labels[v] || v + " · Project Athena";
+  applyTitle();
 }
-function openCalls() { openCallPanel(); menuOpen.value = false; }
-function openAccount() { store.settingsTab = "hesap"; setView("settings"); menuOpen.value = false; }
+function lockNow() { lockApp(); menuOpen.value = false; }
 function startNew() { newSession(); setView("home"); menuOpen.value = false; }
 function openSess(id) { openSession(id); setView("home"); menuOpen.value = false; }
 function delSess(id) { deleteSession(id); }
@@ -418,17 +425,18 @@ function orbClick() {
   const btn = document.querySelector(".mic-btn");
   if (btn) btn.click();
 }
-let healthTimer = null;
-let sysTimer = null;
-let clockTimer = null;
-let widgetTimer = null;
-let eventsTimer = null;
-onMounted(() => {
-  document.title = "Project Athena";
-  document.documentElement.lang = "tr";
-  tickClock();
+function syncClapListener() {
+  if (store.clap && store.gate === "open") startClapListener(onClap);
+  else stopClapListener();
+}
+async function onClap() {
+  if (store.gate !== "open" || store.recording || store.busy) return;
+  go("home");
+  await nextTick();
+  if (voiceRef.value) voiceRef.value.startRec();
+}
+function bootAll() {
   loadPlatform();
-  checkHealth();
   loadApprovals();
   loadKeys();
   loadSessions();
@@ -438,26 +446,39 @@ onMounted(() => {
   loadWidgets();
   loadFolders();
   loadEvents();
-  if (main.token) {
-    mainEnsureSession().then(() => {
-      mainRefreshMe();
-      mainLoadProviders();
-      startIncomingPolling();
-    });
-  }
+  loadWidgetData();
+}
+let healthTimer = null;
+let sysTimer = null;
+let clockTimer = null;
+let widgetTimer = null;
+let eventsTimer = null;
+onMounted(() => {
+  applyTitle();
+  document.documentElement.lang = "tr";
+  tickClock();
+  probeAuth();
+  checkHealth();
   healthTimer = setInterval(checkHealth, 10000);
-  sysTimer = setInterval(loadSystem, 15000);
+  sysTimer = setInterval(loadSystem, 5000);
   clockTimer = setInterval(tickClock, 1000);
   widgetTimer = setInterval(loadWidgets, 5000);
   eventsTimer = setInterval(loadEvents, 30000);
   setTimeout(() => { store.booted = true; }, 700);
 });
+watch(() => store.gate, (g) => {
+  if (g === "open") bootAll();
+  syncClapListener();
+});
 watch(() => store.widgets.length, () => { loadWidgetData(); });
+watch(() => store.clap, syncClapListener);
+watch(() => store.project, applyTitle);
 onUnmounted(() => {
   clearInterval(healthTimer);
   clearInterval(sysTimer);
   clearInterval(clockTimer);
   clearInterval(widgetTimer);
   clearInterval(eventsTimer);
+  stopClapListener();
 });
 </script>

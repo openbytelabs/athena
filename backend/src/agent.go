@@ -412,11 +412,12 @@ var ToolDefs = []Tool{
 		Type: "function",
 		Function: ToolFunction{
 			Name:        "get_weather",
-			Description: "Get current weather for a city.",
+			Description: "Get current weather. Use use_location=true when the user asks about the weather here or the app shared the user's live location. Otherwise pass a city.",
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"city": map[string]any{"type": "string", "description": "City name, e.g. Istanbul"},
+					"city":         map[string]any{"type": "string", "description": "City name, e.g. Istanbul"},
+					"use_location": map[string]any{"type": "boolean", "description": "Use the user's live location instead of a city"},
 				},
 			},
 		},
@@ -937,7 +938,7 @@ var SystemPrompt = strings.Join([]string{
 	"get_volume, set_volume: ses seviyesini okur ve ayarlar.",
 	"lock_screen: ekrani kilitler.",
 	"get_processes: CPU kullanimina gore islemleri listeler.",
-	"get_weather: bir sehrin hava durumunu soyler.",
+	"get_weather: hava durumunu soyler. Kullanici sehrin adini vermeden hava durumunu, yagmuru, sicakligi veya buradaki havayi sorarsa use_location=true ile cagir ve sehrin adini sorma. Kullanici belirli bir sehir soylerse city alanini doldur.",
 	"get_public_ip: dis IP adresini soyler.",
 	"calculate: matematik islemi hesaplar.",
 	"web_search: internette guncel bilgi arar. Guncel olay, haber ve gercekler icin kullan, sonuclari kisa ve konusma diliyle ozetle.",
@@ -967,6 +968,8 @@ var SystemPrompt = strings.Join([]string{
 	"MAIL KURALI: prepare_email cagirdiginda arac sonucu frontendde ortada acilan mail kutusunda gosterilir. Kullaniciya maili hazirladigini ve kutudan adresi secip mailto ile gonderebilecegini soyle.",
 	"DESCRIPTION KURALI: create_description cagirdiginda sonuc frontendde ortada acilan aciklama kutusunda gosterilir. Kullaniciya aciklamayi hazirladigini soyle.",
 	"NOT KURALI: kullanici not olustur, not ekle, kutucuk ekle derse add_widget aracini kullan (turu notes sec). Kullanici sunu hatirla, unutma, aklimda tut derse remember aracini kullan. Ikisini karistirma.",
+	"KONUM KURALI: Uygulama kullanicinin anlik konumunu paylastiginda bunu hava durumu ve yakin cevre sorulari icin kullan. Konum paylasildiysa kullaniciya hangi sehirde oldugunu sorma. Konum yoksa ve soru buradaki havayla ilgiliyse sehrin adini kisa bir soruyla netlestir.",
+	"HATIRLATMA KURALI: Kullanici bir seyi hatirlatmamizi isterse remind_in veya add_calendar_event aracini kullan. Zaman ifadesini oldugu gibi degil, anladigin sekilde when veya in alanina yaz. Zaman belirtilmemisse tek kisa soruyla ne zaman hatirlatacagini sor. Onay olarak uzun aciklama yazma, sadece kisa ve dogal bir cumle soyle.",
 	"",
 	"ONAY KURALI:",
 	"open_url, open_app, run_command, send_discord_message, send_telegram_message, send_slack_message, write_file, append_file, copy_file, move_file, delete_file, open_file, set_clipboard, send_notification, set_volume, take_screenshot, set_dark_mode, kill_process, lock_screen, control_mouse, control_keyboard, control_media, send_file ve search_platform araclari erisim moduna gore calisir. Sinirli modda tamami onay ister ve arac sana bir onay numarasi dondurur. Cagirdiginda bir onay kaydi olusur ve arac sana bir onay numarasi dondurur. Onay numarasini kullaniciya oldugu gibi, tek karakter bile degistirmeden soyle. Kullaniciya yapilacak isi kisa ve net sekilde anlat, onay numarasini soyle ve onay panelinden onaylamasini iste. Onaylanmadan islem gerceklesmez, bu yuzden actim, gonderdim, calistirdim gibi ifadeleri yalnizca arac basariyla calistiktan sonra kullan.",
@@ -1193,6 +1196,9 @@ func (b *chatBreaker) fail() {
 
 type RunOptions struct {
 	SuppressSchedule bool
+	Latitude         float64
+	Longitude        float64
+	HasLocation      bool
 }
 
 func (a *Agent) Run(ctx context.Context, sessionID, userMsg, modelID string, override *Provider) (string, error) {
@@ -1257,6 +1263,10 @@ func (a *Agent) RunWithOptions(ctx context.Context, sessionID, userMsg, modelID 
 		tools = ensureTool(tools, "open_app")
 	}
 	norm := normTR(userMsg)
+	if strings.Contains(norm, "hava") || strings.Contains(norm, "yagmur") || strings.Contains(norm, "kar") ||
+		strings.Contains(norm, "sicaklik") || strings.Contains(norm, "ruzgar") || strings.Contains(norm, "nem") {
+		tools = ensureTool(tools, "get_weather")
+	}
 	if wantsPhoneCall(norm) {
 		tools = ensureTool(tools, "call_user")
 		if strings.Contains(norm, "her gun") || strings.Contains(norm, "hergun") || strings.Contains(norm, "saat") || strings.Contains(norm, "every day") || strings.Contains(norm, "dakika sonra") || strings.Contains(norm, "saniye sonra") || strings.Contains(norm, "sonra ara") || strings.Contains(norm, "zamanla") || strings.Contains(norm, "schedule") {
@@ -1315,7 +1325,7 @@ func (a *Agent) RunWithOptions(ctx context.Context, sessionID, userMsg, modelID 
 		tools = removeTools(tools, "schedule_call", "schedule_task")
 	}
 
-	reply, err := a.runLoop(ctx, history, sessionID, prov, tools)
+	reply, err := a.runLoop(ctx, history, sessionID, prov, tools, opts)
 	if err != nil {
 		return "", err
 	}
@@ -1840,7 +1850,7 @@ func deviceSession(sessionID string) bool {
 	return s == "ios" || strings.HasPrefix(s, "ios-") || strings.HasPrefix(s, "ios_") || strings.HasPrefix(s, "iphone")
 }
 
-func (a *Agent) runLoop(ctx context.Context, msgs []ChatMessage, sessionID string, prov *Provider, tools []Tool) (string, error) {
+func (a *Agent) runLoop(ctx context.Context, msgs []ChatMessage, sessionID string, prov *Provider, tools []Tool, opts RunOptions) (string, error) {
 	lastUser := ""
 	for i := len(msgs) - 1; i >= 0; i-- {
 		if msgs[i].Role == "user" {
@@ -1854,6 +1864,9 @@ func (a *Agent) runLoop(ctx context.Context, msgs []ChatMessage, sessionID strin
 	}
 	if pblock := a.platformBlock(); pblock != "" {
 		systemPrompt += "\n\n" + pblock
+	}
+	if opts.HasLocation {
+		systemPrompt += "\n\nKULLANICININ KONUMU: Kullanici su an canli konumunu paylasti. Hava durumu, yagmur, sicaklik veya yakin cevre sorularinda get_weather aracini use_location=true ile cagir; sehrin adini sorma."
 	}
 	full := append([]ChatMessage{{Role: "system", Content: systemPrompt}}, msgs...)
 	modelOpened := false
@@ -1898,7 +1911,7 @@ func (a *Agent) runLoop(ctx context.Context, msgs []ChatMessage, sessionID strin
 				}
 				msg.ToolCalls = []ToolCall{tc}
 				full = append(full, msg)
-				res, derr := a.dispatch(ctx, sessionID, tc)
+				res, derr := a.dispatch(ctx, sessionID, tc, opts)
 				if derr != nil {
 					a.log.Error("tool error", "name", tc.Function.Name, "err", derr)
 					res = "error: " + derr.Error()
@@ -1969,7 +1982,7 @@ func (a *Agent) runLoop(ctx context.Context, msgs []ChatMessage, sessionID strin
 				scheduledCall = true
 			}
 			a.log.Info("tool call", "name", tc.Function.Name, "args", string(tc.Function.Arguments))
-			res, err := a.dispatch(ctx, sessionID, tc)
+			res, err := a.dispatch(ctx, sessionID, tc, opts)
 			if err != nil {
 				a.log.Error("tool error", "name", tc.Function.Name, "err", err)
 				res = "error: " + err.Error()
@@ -2027,7 +2040,7 @@ var routineTools = map[string]bool{
 	"send_notification":     true,
 }
 
-func (a *Agent) dispatch(ctx context.Context, sessionID string, tc ToolCall) (string, error) {
+func (a *Agent) dispatch(ctx context.Context, sessionID string, tc ToolCall, opts RunOptions) (string, error) {
 	var args map[string]any
 	raw := tc.Function.Arguments
 	if len(raw) > 0 && raw[0] == '"' {
@@ -2258,7 +2271,16 @@ func (a *Agent) dispatch(ctx context.Context, sessionID string, tc ToolCall) (st
 		}
 		return out, nil
 	case "get_weather":
-		out, err := GetWeather(ctx, get("city"))
+		city := strings.TrimSpace(get("city"))
+		useLocation := strings.EqualFold(strings.TrimSpace(get("use_location")), "true") || city == ""
+		if useLocation && opts.HasLocation {
+			out, err := GetWeatherCoords(ctx, opts.Latitude, opts.Longitude)
+			if err != nil {
+				return "", err
+			}
+			return out, nil
+		}
+		out, err := GetWeather(ctx, city)
 		if err != nil {
 			return "", err
 		}
