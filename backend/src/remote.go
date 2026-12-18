@@ -79,6 +79,9 @@ type remoteRuntime struct {
 	audioSynced  bool
 	micErr       string
 	moveCh       chan remoteMoveJob
+	pushMu       sync.Mutex
+	pushRunning  bool
+	pushGen      int64
 }
 
 type remoteMoveJob struct {
@@ -721,6 +724,89 @@ func (r *remoteRuntime) moveWorker(ctx context.Context) {
 	}
 }
 
+func (r *remoteRuntime) startScreenPush() {
+	r.mu.Lock()
+	ctx := r.ctx
+	r.mu.Unlock()
+	if ctx == nil {
+		return
+	}
+	r.pushMu.Lock()
+	if r.pushRunning {
+		r.pushMu.Unlock()
+		return
+	}
+	r.pushRunning = true
+	r.pushGen++
+	gen := r.pushGen
+	r.pushMu.Unlock()
+	go r.screenPushLoop(ctx, gen)
+}
+
+func (r *remoteRuntime) stopScreenPush() {
+	r.pushMu.Lock()
+	r.pushRunning = false
+	r.pushGen++
+	r.pushMu.Unlock()
+}
+
+func (r *remoteRuntime) pushActive(gen int64) bool {
+	r.pushMu.Lock()
+	defer r.pushMu.Unlock()
+	return r.pushRunning && r.pushGen == gen
+}
+
+func (r *remoteRuntime) frameWatching(ctx context.Context) bool {
+	token, _, _ := r.session()
+	if token == "" {
+		return true
+	}
+	out, err := r.get(ctx, "/api/agent/frame", token, 5*time.Second)
+	if err != nil {
+		return true
+	}
+	watching, _ := out["watching"].(bool)
+	return watching
+}
+
+func (r *remoteRuntime) screenPushLoop(ctx context.Context, gen int64) {
+	started := time.Now()
+	pushes := 0
+	for r.pushActive(gen) {
+		if ctx.Err() != nil {
+			return
+		}
+		frame, err := controlFrameCapture(ctx, 960, 45, true)
+		if err != nil {
+			sleepContext(ctx, 400*time.Millisecond)
+			continue
+		}
+		token, _, _ := r.session()
+		if token == "" {
+			sleepContext(ctx, 400*time.Millisecond)
+			continue
+		}
+		if _, err := r.post(ctx, "/api/agent/frame", map[string]any{"data": base64.StdEncoding.EncodeToString(frame.Data)}, token, 15*time.Second); err != nil {
+			if strings.Contains(err.Error(), "HTTP 404") {
+				break
+			}
+			sleepContext(ctx, 300*time.Millisecond)
+			continue
+		}
+		pushes++
+		if pushes%25 == 0 && time.Since(started) > 20*time.Second && !r.frameWatching(ctx) {
+			break
+		}
+		sleepContext(ctx, 30*time.Millisecond)
+	}
+	r.pushMu.Lock()
+	if r.pushGen == gen {
+		r.pushRunning = false
+		r.pushGen++
+	}
+	r.pushMu.Unlock()
+}
+
 func (r *remoteRuntime) run(ctx context.Context, token, id, action string, params map[string]any) {
 	cctx, cancel := context.WithTimeout(ctx, 40*time.Second)
 	okResult, output, data := r.execute(cctx, action, params)
@@ -892,7 +978,11 @@ func (r *remoteRuntime) execute(ctx context.Context, action string, params map[s
 			return false, err.Error(), ""
 		}
 		return true, frame.MIME, base64.StdEncoding.EncodeToString(frame.Data)
-	case "screen_start", "screen_stop":
+	case "screen_start":
+		r.startScreenPush()
+		return true, "ok", ""
+	case "screen_stop":
+		r.stopScreenPush()
 		return true, "ok", ""
 	case "apps":
 		appsCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
