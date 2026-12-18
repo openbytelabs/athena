@@ -110,6 +110,14 @@ var controlFrameCache struct {
 	at    time.Time
 }
 
+var controlCaptureMu sync.Mutex
+
+var controlScreenInfoCache struct {
+	sync.Mutex
+	info controlScreenInfo
+	at   time.Time
+}
+
 type controlBridgePermissions struct {
 	Platform         string `json:"platform"`
 	Accessibility    bool   `json:"accessibility"`
@@ -297,6 +305,13 @@ func macScreenInfo(ctx context.Context) (controlScreenInfo, error) {
 	if runtime.GOOS != "darwin" {
 		return controlScreenInfo{}, fmt.Errorf("screen info unsupported on %s", runtime.GOOS)
 	}
+	controlScreenInfoCache.Lock()
+	if time.Since(controlScreenInfoCache.at) < 60*time.Second && controlScreenInfoCache.info.Width > 0 {
+		info := controlScreenInfoCache.info
+		controlScreenInfoCache.Unlock()
+		return info, nil
+	}
+	controlScreenInfoCache.Unlock()
 	out, err := runJXA(ctx, `ObjC.import("AppKit"); var s=$.NSScreen.mainScreen; JSON.stringify({width:Math.round(s.frame.size.width),height:Math.round(s.frame.size.height),scale:s.backingScaleFactor})`)
 	if err != nil {
 		return controlScreenInfo{}, err
@@ -305,6 +320,10 @@ func macScreenInfo(ctx context.Context) (controlScreenInfo, error) {
 	if err := json.Unmarshal([]byte(out), &info); err != nil {
 		return controlScreenInfo{}, fmt.Errorf("invalid response")
 	}
+	controlScreenInfoCache.Lock()
+	controlScreenInfoCache.info = info
+	controlScreenInfoCache.at = time.Now()
+	controlScreenInfoCache.Unlock()
 	return info, nil
 }
 
@@ -952,10 +971,16 @@ func controlFrameCapture(ctx context.Context, width, quality int, fresh bool) (c
 		}
 		controlFrameCache.Unlock()
 	}
-	controlFrameCache.Lock()
-	defer controlFrameCache.Unlock()
-	if !fresh && controlFrameCache.key == key && time.Since(controlFrameCache.at) < 700*time.Millisecond {
-		return controlFrameCache.frame, nil
+	controlCaptureMu.Lock()
+	defer controlCaptureMu.Unlock()
+	if !fresh {
+		controlFrameCache.Lock()
+		if controlFrameCache.key == key && time.Since(controlFrameCache.at) < 700*time.Millisecond {
+			frame := controlFrameCache.frame
+			controlFrameCache.Unlock()
+			return frame, nil
+		}
+		controlFrameCache.Unlock()
 	}
 	cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
@@ -1034,9 +1059,11 @@ func controlFrameCapture(ctx context.Context, width, quality int, fresh bool) (c
 		frame.FrameW, frame.FrameH = controlImageSize(frame.Data)
 	}
 	frame.At = time.Now().Unix()
+	controlFrameCache.Lock()
 	controlFrameCache.key = key
 	controlFrameCache.frame = frame
 	controlFrameCache.at = time.Now()
+	controlFrameCache.Unlock()
 	return frame, nil
 }
 

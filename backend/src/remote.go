@@ -78,6 +78,12 @@ type remoteRuntime struct {
 	audioChunks  []string
 	audioSynced  bool
 	micErr       string
+	moveCh       chan remoteMoveJob
+}
+
+type remoteMoveJob struct {
+	id     string
+	params map[string]any
 }
 
 func remoteEnvBool(key string) (bool, bool) {
@@ -135,6 +141,7 @@ func newRemoteRuntime(log *slog.Logger) *remoteRuntime {
 		server:  server,
 		name:    name,
 		state:   state,
+		moveCh:  make(chan remoteMoveJob, 1),
 	}
 	r.load()
 	return r
@@ -209,6 +216,7 @@ func (r *remoteRuntime) start(ctx context.Context) {
 	go r.loop(runCtx)
 	go r.audioLoop(runCtx)
 	go r.micLoop(runCtx)
+	go r.moveWorker(runCtx)
 }
 
 func (r *remoteRuntime) stop() {
@@ -657,16 +665,71 @@ func (r *remoteRuntime) poll(ctx context.Context) error {
 		id, _ := cmd["id"].(string)
 		action, _ := cmd["action"].(string)
 		params, _ := cmd["params"].(map[string]any)
-		cctx, cancel := context.WithTimeout(ctx, 40*time.Second)
-		okResult, output, data := r.execute(cctx, action, params)
-		cancel()
-		if id != "" {
-			if err := r.result(ctx, token, id, okResult, output, data); err != nil {
-				r.fail(err)
+		if strings.EqualFold(strings.TrimSpace(action), "mouse") && remoteMouseMove(params) {
+			r.queueMove(ctx, token, remoteMoveJob{id: id, params: params})
+			continue
+		}
+		go r.run(ctx, token, id, action, params)
+	}
+	return nil
+}
+
+func remoteMouseMove(params map[string]any) bool {
+	if remoteBool(params, "click") {
+		return false
+	}
+	switch strings.ToLower(remoteString(params, "action")) {
+	case "", "move":
+		return true
+	}
+	return false
+}
+
+func (r *remoteRuntime) queueMove(ctx context.Context, token string, job remoteMoveJob) {
+	select {
+	case r.moveCh <- job:
+		return
+	default:
+	}
+	select {
+	case old := <-r.moveCh:
+		if old.id != "" {
+			go func() { _ = r.result(ctx, token, old.id, true, "superseded", "") }()
+		}
+	default:
+	}
+	select {
+	case r.moveCh <- job:
+	default:
+	}
+}
+
+func (r *remoteRuntime) moveWorker(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case job := <-r.moveCh:
+			token, _, _ := r.session()
+			cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+			okResult, output, data := r.execute(cctx, "mouse", job.params)
+			cancel()
+			if job.id != "" && token != "" {
+				_ = r.result(ctx, token, job.id, okResult, output, data)
 			}
 		}
 	}
-	return nil
+}
+
+func (r *remoteRuntime) run(ctx context.Context, token, id, action string, params map[string]any) {
+	cctx, cancel := context.WithTimeout(ctx, 40*time.Second)
+	okResult, output, data := r.execute(cctx, action, params)
+	cancel()
+	if id != "" {
+		if err := r.result(ctx, token, id, okResult, output, data); err != nil {
+			r.fail(err)
+		}
+	}
 }
 
 func (r *remoteRuntime) result(ctx context.Context, token, id string, ok bool, output, data string) error {

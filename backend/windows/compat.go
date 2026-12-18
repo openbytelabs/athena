@@ -32,17 +32,19 @@ func resizeRGBA(src *image.RGBA, width int) *image.RGBA {
 	dst := image.NewRGBA(image.Rect(0, 0, width, dh))
 	for dy := 0; dy < dh; dy++ {
 		y0, y1 := dy*sh/dh, max((dy+1)*sh/dh, dy*sh/dh+1)
+		n := uint32(y1 - y0)
 		for dx := 0; dx < width; dx++ {
 			x0, x1 := dx*sw/width, max((dx+1)*sw/width, dx*sw/width+1)
 			var r, g, b uint32
 			for y := y0; y < y1; y++ {
-				for i := src.PixOffset(minX+x0, minY+y); i < src.PixOffset(minX+x1, minY+y); i += 4 {
+				start := src.PixOffset(minX+x0, minY+y)
+				for i := start; i < start+(x1-x0)*4; i += 4 {
 					r, g, b = r+uint32(src.Pix[i]), g+uint32(src.Pix[i+1]), b+uint32(src.Pix[i+2])
 				}
 			}
-			n := uint32((y1 - y0) * (x1 - x0))
+			count := n * uint32(x1-x0)
 			o := dst.PixOffset(dx, dy)
-			dst.Pix[o], dst.Pix[o+1], dst.Pix[o+2], dst.Pix[o+3] = uint8(r/n), uint8(g/n), uint8(b/n), 255
+			dst.Pix[o], dst.Pix[o+1], dst.Pix[o+2], dst.Pix[o+3] = uint8(r/count), uint8(g/count), uint8(b/count), 255
 		}
 	}
 	return dst
