@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"os"
 	"os/exec"
@@ -25,6 +26,10 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/shirou/gopsutil/v3/cpu"
+	"github.com/shirou/gopsutil/v3/disk"
+	"github.com/shirou/gopsutil/v3/host"
+	"github.com/shirou/gopsutil/v3/mem"
 	"github.com/skip2/go-qrcode"
 )
 
@@ -1242,6 +1247,19 @@ func (r *remoteRuntime) execute(ctx context.Context, action string, params map[s
 	case "screen_stop":
 		r.stopScreenPush()
 		return true, "ok", ""
+	case "sysinfo":
+		return remoteSysinfo(ctx)
+	case "message_send":
+		platform := strings.ToLower(strings.TrimSpace(remoteString(params, "platform")))
+		text := strings.TrimSpace(remoteString(params, "text"))
+		target := strings.TrimSpace(remoteString(params, "target"))
+		if text == "" {
+			return false, "mesaj metni gerekli", ""
+		}
+		if err := remoteSendMessage(ctx, platform, target, text); err != nil {
+			return false, err.Error(), ""
+		}
+		return true, "gönderildi", ""
 	case "apps":
 		appsCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
 		defer cancel()
@@ -1387,6 +1405,64 @@ func (r *remoteRuntime) execute(ctx context.Context, action string, params map[s
 		return false, "bu işlem desteklenmiyor", ""
 	}
 	return false, "desteklenmeyen işlem: " + action, ""
+}
+
+func remoteSysinfo(ctx context.Context) (bool, string, string) {
+	info := map[string]any{"os": runtime.GOOS}
+	if hostInfo, err := host.InfoWithContext(ctx); err == nil && hostInfo != nil {
+		info["hostname"] = hostInfo.Hostname
+		info["uptimeSeconds"] = int64(hostInfo.Uptime)
+	}
+	if percents, err := cpu.PercentWithContext(ctx, 300*time.Millisecond, false); err == nil && len(percents) > 0 {
+		info["cpuPercent"] = math.Round(percents[0]*10) / 10
+	}
+	if models, err := cpu.InfoWithContext(ctx); err == nil && len(models) > 0 {
+		info["cpuModel"] = strings.TrimSpace(models[0].ModelName)
+		info["cpuCores"] = len(models)
+	}
+	if vm, err := mem.VirtualMemoryWithContext(ctx); err == nil && vm != nil {
+		info["ramTotal"] = vm.Total
+		info["ramUsed"] = vm.Used
+		info["ramPercent"] = vm.UsedPercent
+	}
+	root := "/"
+	if runtime.GOOS == "windows" {
+		root = `C:\`
+	}
+	if usage, err := disk.UsageWithContext(ctx, root); err == nil && usage != nil {
+		info["diskPath"] = usage.Path
+		info["diskTotal"] = usage.Total
+		info["diskUsed"] = usage.Used
+		info["diskPercent"] = usage.UsedPercent
+	}
+	return true, "", remoteData(info)
+}
+
+func remoteSendMessage(ctx context.Context, platform, target, text string) error {
+	switch platform {
+	case "telegram":
+		token := strings.TrimSpace(os.Getenv("TELEGRAM_BOT_TOKEN"))
+		chatID := strings.TrimSpace(target)
+		if chatID == "" {
+			chatID = strings.TrimSpace(os.Getenv("TELEGRAM_CHAT_ID"))
+		}
+		if token == "" || chatID == "" {
+			return fmt.Errorf("Telegram bağlı değil: TELEGRAM_BOT_TOKEN ve TELEGRAM_CHAT_ID ayarlanmamış")
+		}
+		return SendTelegramMessage(ctx, token, chatID, text)
+	case "slack":
+		token := strings.TrimSpace(os.Getenv("SLACK_BOT_TOKEN"))
+		channel := strings.TrimSpace(target)
+		if channel == "" {
+			channel = strings.TrimSpace(os.Getenv("SLACK_CHANNEL_ID"))
+		}
+		if token == "" || channel == "" {
+			return fmt.Errorf("Slack bağlı değil: SLACK_BOT_TOKEN ve SLACK_CHANNEL_ID ayarlanmamış")
+		}
+		return SendSlackMessage(ctx, token, channel, text)
+	default:
+		return fmt.Errorf("geçersiz platform")
+	}
 }
 
 func remoteMouse(ctx context.Context, params map[string]any, forceClick bool) (string, error) {
