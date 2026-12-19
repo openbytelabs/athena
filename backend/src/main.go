@@ -163,6 +163,15 @@ func main() {
 
 	srv := NewServer(cfg, agent, monitor, sched, log)
 	srv.remote = newRemoteRuntime(log)
+	srv.remote.messageCreds = func(platform string) (string, string) {
+		switch platform {
+		case "telegram":
+			return cfg.TelegramBotToken, cfg.TelegramChatID
+		case "slack":
+			return cfg.SlackBotToken, cfg.SlackChannelID
+		}
+		return "", ""
+	}
 	if mainClient != nil {
 		mainClient.control = srv.executeControlAction
 	}

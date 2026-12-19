@@ -99,6 +99,7 @@ type remoteRuntime struct {
 	e2eKey       []byte
 	e2eMobilePub string
 	e2eCheckedAt time.Time
+	messageCreds func(platform string) (string, string)
 }
 
 type remoteMoveJob struct {
@@ -1256,7 +1257,7 @@ func (r *remoteRuntime) execute(ctx context.Context, action string, params map[s
 		if text == "" {
 			return false, "mesaj metni gerekli", ""
 		}
-		if err := remoteSendMessage(ctx, platform, target, text); err != nil {
+		if err := r.remoteSendMessage(ctx, platform, target, text); err != nil {
 			return false, err.Error(), ""
 		}
 		return true, "gönderildi", ""
@@ -1407,14 +1408,43 @@ func (r *remoteRuntime) execute(ctx context.Context, action string, params map[s
 	return false, "desteklenmeyen işlem: " + action, ""
 }
 
+func remoteSampleCPUPercent(ctx context.Context) (float64, error) {
+	first, err := cpu.TimesWithContext(ctx, false)
+	if err != nil || len(first) == 0 {
+		return 0, fmt.Errorf("cpu times unavailable")
+	}
+	select {
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	case <-time.After(700 * time.Millisecond):
+	}
+	second, err := cpu.TimesWithContext(ctx, false)
+	if err != nil || len(second) == 0 {
+		return 0, fmt.Errorf("cpu times unavailable")
+	}
+	totalDelta := second[0].Total() - first[0].Total()
+	if totalDelta <= 0 {
+		return 0, nil
+	}
+	idleDelta := second[0].Idle - first[0].Idle
+	percent := (1 - idleDelta/totalDelta) * 100
+	if percent < 0 {
+		percent = 0
+	}
+	if percent > 100 {
+		percent = 100
+	}
+	return math.Round(percent*10) / 10, nil
+}
+
 func remoteSysinfo(ctx context.Context) (bool, string, string) {
 	info := map[string]any{"os": runtime.GOOS}
 	if hostInfo, err := host.InfoWithContext(ctx); err == nil && hostInfo != nil {
 		info["hostname"] = hostInfo.Hostname
 		info["uptimeSeconds"] = int64(hostInfo.Uptime)
 	}
-	if percents, err := cpu.PercentWithContext(ctx, 300*time.Millisecond, false); err == nil && len(percents) > 0 {
-		info["cpuPercent"] = math.Round(percents[0]*10) / 10
+	if percent, err := remoteSampleCPUPercent(ctx); err == nil {
+		info["cpuPercent"] = percent
 	}
 	if models, err := cpu.InfoWithContext(ctx); err == nil && len(models) > 0 {
 		info["cpuModel"] = strings.TrimSpace(models[0].ModelName)
@@ -1438,23 +1468,41 @@ func remoteSysinfo(ctx context.Context) (bool, string, string) {
 	return true, "", remoteData(info)
 }
 
-func remoteSendMessage(ctx context.Context, platform, target, text string) error {
+func (r *remoteRuntime) remoteSendMessage(ctx context.Context, platform, target, text string) error {
+	creds := func(p string) (string, string) {
+		if r.messageCreds != nil {
+			if token, dest := r.messageCreds(p); token != "" || dest != "" {
+				return token, dest
+			}
+		}
+		switch p {
+		case "telegram":
+			return os.Getenv("TELEGRAM_BOT_TOKEN"), os.Getenv("TELEGRAM_CHAT_ID")
+		case "slack":
+			return os.Getenv("SLACK_BOT_TOKEN"), os.Getenv("SLACK_CHANNEL_ID")
+		}
+		return "", ""
+	}
 	switch platform {
 	case "telegram":
-		token := strings.TrimSpace(os.Getenv("TELEGRAM_BOT_TOKEN"))
-		chatID := strings.TrimSpace(target)
-		if chatID == "" {
-			chatID = strings.TrimSpace(os.Getenv("TELEGRAM_CHAT_ID"))
+		token, chatID := creds("telegram")
+		token = strings.TrimSpace(token)
+		if strings.TrimSpace(target) != "" {
+			chatID = strings.TrimSpace(target)
+		} else {
+			chatID = strings.TrimSpace(chatID)
 		}
 		if token == "" || chatID == "" {
 			return fmt.Errorf("Telegram bağlı değil: TELEGRAM_BOT_TOKEN ve TELEGRAM_CHAT_ID ayarlanmamış")
 		}
 		return SendTelegramMessage(ctx, token, chatID, text)
 	case "slack":
-		token := strings.TrimSpace(os.Getenv("SLACK_BOT_TOKEN"))
-		channel := strings.TrimSpace(target)
-		if channel == "" {
-			channel = strings.TrimSpace(os.Getenv("SLACK_CHANNEL_ID"))
+		token, channel := creds("slack")
+		token = strings.TrimSpace(token)
+		if strings.TrimSpace(target) != "" {
+			channel = strings.TrimSpace(target)
+		} else {
+			channel = strings.TrimSpace(channel)
 		}
 		if token == "" || channel == "" {
 			return fmt.Errorf("Slack bağlı değil: SLACK_BOT_TOKEN ve SLACK_CHANNEL_ID ayarlanmamış")
