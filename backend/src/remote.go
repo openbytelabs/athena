@@ -1250,6 +1250,8 @@ func (r *remoteRuntime) execute(ctx context.Context, action string, params map[s
 		return true, "ok", ""
 	case "sysinfo":
 		return remoteSysinfo(ctx)
+	case "bridge_creds":
+		return r.remoteBridgeCreds()
 	case "message_send":
 		platform := strings.ToLower(strings.TrimSpace(remoteString(params, "platform")))
 		text := strings.TrimSpace(remoteString(params, "text"))
@@ -1466,6 +1468,27 @@ func remoteSysinfo(ctx context.Context) (bool, string, string) {
 		info["diskPercent"] = usage.UsedPercent
 	}
 	return true, "", remoteData(info)
+}
+
+func (r *remoteRuntime) remoteBridgeCreds() (bool, string, string) {
+	creds := map[string]string{}
+	if r.messageCreds != nil {
+		if token, target := r.messageCreds("telegram"); token != "" || target != "" {
+			creds["telegramToken"] = token
+			creds["telegramChat"] = target
+		}
+		if token, target := r.messageCreds("slack"); token != "" || target != "" {
+			creds["slackToken"] = token
+			creds["slackChannel"] = target
+		}
+	}
+	if len(creds) == 0 {
+		creds["telegramToken"] = os.Getenv("TELEGRAM_BOT_TOKEN")
+		creds["telegramChat"] = os.Getenv("TELEGRAM_CHAT_ID")
+		creds["slackToken"] = os.Getenv("SLACK_BOT_TOKEN")
+		creds["slackChannel"] = os.Getenv("SLACK_CHANNEL_ID")
+	}
+	return true, "", remoteData(creds)
 }
 
 func (r *remoteRuntime) remoteSendMessage(ctx context.Context, platform, target, text string) error {
