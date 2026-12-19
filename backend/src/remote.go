@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gorilla/websocket"
 	"github.com/skip2/go-qrcode"
 )
 
@@ -769,9 +770,39 @@ func (r *remoteRuntime) frameWatching(ctx context.Context) bool {
 	return watching
 }
 
+func (r *remoteRuntime) dialStream(ctx context.Context, token string) (*websocket.Conn, int, error) {
+	url := r.server
+	if strings.HasPrefix(url, "https://") {
+		url = "wss://" + strings.TrimPrefix(url, "https://")
+	} else if strings.HasPrefix(url, "http://") {
+		url = "ws://" + strings.TrimPrefix(url, "http://")
+	}
+	header := http.Header{}
+	if token != "" {
+		header.Set("Authorization", "Bearer "+token)
+	}
+	dialer := websocket.Dialer{HandshakeTimeout: 10 * time.Second}
+	conn, resp, err := dialer.DialContext(ctx, url+"/api/agent/stream", header)
+	status := 0
+	if resp != nil {
+		status = resp.StatusCode
+		if resp.Body != nil {
+			resp.Body.Close()
+		}
+	}
+	return conn, status, err
+}
+
 func (r *remoteRuntime) screenPushLoop(ctx context.Context, gen int64) {
 	started := time.Now()
 	pushes := 0
+	var conn *websocket.Conn
+	wsDisabled := false
+	defer func() {
+		if conn != nil {
+			conn.Close()
+		}
+	}()
 	for r.pushActive(gen) {
 		if ctx.Err() != nil {
 			return
@@ -786,18 +817,48 @@ func (r *remoteRuntime) screenPushLoop(ctx context.Context, gen int64) {
 			sleepContext(ctx, 400*time.Millisecond)
 			continue
 		}
-		if _, err := r.post(ctx, "/api/agent/frame", map[string]any{"data": base64.StdEncoding.EncodeToString(frame.Data)}, token, 15*time.Second); err != nil {
-			if strings.Contains(err.Error(), "HTTP 404") {
-				break
+		sent := false
+		if !wsDisabled {
+			if conn == nil {
+				c, status, derr := r.dialStream(ctx, token)
+				if derr == nil {
+					conn = c
+				} else if status == http.StatusNotFound {
+					wsDisabled = true
+				} else {
+					sleepContext(ctx, 300*time.Millisecond)
+					continue
+				}
 			}
-			sleepContext(ctx, 300*time.Millisecond)
+			if conn != nil {
+				conn.SetWriteDeadline(time.Now().Add(3 * time.Second))
+				if werr := conn.WriteMessage(websocket.BinaryMessage, frame.Data); werr != nil {
+					conn.Close()
+					conn = nil
+					sleepContext(ctx, 200*time.Millisecond)
+					continue
+				}
+				sent = true
+			}
+		}
+		if !sent && wsDisabled {
+			if _, err := r.post(ctx, "/api/agent/frame", map[string]any{"data": base64.StdEncoding.EncodeToString(frame.Data)}, token, 15*time.Second); err != nil {
+				if strings.Contains(err.Error(), "HTTP 404") {
+					break
+				}
+				sleepContext(ctx, 300*time.Millisecond)
+				continue
+			}
+			sent = true
+		}
+		if !sent {
 			continue
 		}
 		pushes++
 		if pushes%25 == 0 && time.Since(started) > 20*time.Second && !r.frameWatching(ctx) {
 			break
 		}
-		sleepContext(ctx, 30*time.Millisecond)
+		sleepContext(ctx, 10*time.Millisecond)
 	}
 	r.pushMu.Lock()
 	if r.pushGen == gen {
