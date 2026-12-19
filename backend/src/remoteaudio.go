@@ -118,7 +118,13 @@ func (r *remoteRuntime) pushMicChunk(ctx context.Context, chunk string) error {
 	if token == "" || !paired {
 		return fmt.Errorf("eşleştirme gerekli")
 	}
-	if _, err := r.post(ctx, "/api/audio", map[string]any{"chunk": chunk}, token, 15*time.Second); err != nil {
+	wire := chunk
+	if raw, err := base64.StdEncoding.DecodeString(chunk); err == nil && len(raw) > 0 {
+		if enc, done := r.e2eEncrypt(raw); done {
+			wire = base64.StdEncoding.EncodeToString(enc)
+		}
+	}
+	if _, err := r.post(ctx, "/api/audio", map[string]any{"chunk": wire}, token, 15*time.Second); err != nil {
 		return err
 	}
 	r.mu.Lock()
@@ -189,6 +195,9 @@ func (r *remoteRuntime) audioLoop(ctx context.Context) {
 			}
 			for _, chunk := range chunks {
 				if data, err := base64.StdEncoding.DecodeString(chunk); err == nil && len(data) > 0 {
+					if plain, done := r.e2eDecrypt(data); done {
+						data = plain
+					}
 					desktopAudio.writePCM(data)
 				}
 			}
