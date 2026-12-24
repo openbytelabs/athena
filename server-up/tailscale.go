@@ -41,7 +41,7 @@ func loadTailscaleIP() string {
 	return st.IP
 }
 
-func saveTailscaleIP(ip string) {
+func SaveTailscaleIP(ip string) {
 	p := tailscaleConfigPath()
 	if p == "" {
 		return
@@ -170,7 +170,6 @@ func installTailscale() bool {
 
 func printTailscaleGuide() {
 	fmt.Println(`Tailscale bağlantı rehberi
-==========================
 
 Tailscale, cihazlarınız arasında şifreli özel ağ kurar.
 Aynı tailnet'e bağlı cihazlar bu Mac'teki servislere
@@ -266,7 +265,7 @@ func tailscaleCommand(root string) {
 	if !inTailscaleRange(parsed) {
 		fmt.Println("Not: Tailscale IP adresleri genellikle 100.x.x.x aralığındadır.")
 	}
-	saveTailscaleIP(ip)
+	SaveTailscaleIP(ip)
 	dnsName := tailscaleDNSName(bin)
 	fmt.Println()
 	fmt.Printf("Tailscale IP: %s\n", ip)
@@ -277,7 +276,7 @@ func tailscaleCommand(root string) {
 	for _, s := range services(root) {
 		fmt.Printf("  %s: http://%s:%d%s\n", s.Name, ip, s.Port, s.HealthPath)
 		if dnsName != "" {
-			fmt.Printf("  %s (MagicDNS): http://%s:%d%s\n", s.Name, dnsName, s.Port, s.HealthPath)
+			fmt.Printf("  %s MagicDNS: http://%s:%d%s\n", s.Name, dnsName, s.Port, s.HealthPath)
 		}
 	}
 	fmt.Println()
