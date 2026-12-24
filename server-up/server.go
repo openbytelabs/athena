@@ -370,16 +370,40 @@ WantedBy=default.target
 			return err
 		}
 		return os.WriteFile(p, []byte(content), 0644)
+	case "windows":
+		if len(u.Argv) == 0 {
+			if managerFileExists(u) {
+				return nil
+			}
+			return fmt.Errorf("unit tanımı yok: %s", u.Key)
+		}
+		p := windowsLauncherPath(u)
+		if p == "" {
+			return fmt.Errorf("kullanıcı config klasörü bulunamadı")
+		}
+		parts := make([]string, 0, len(u.Argv))
+		for _, a := range u.Argv {
+			parts = append(parts, quoteArg(a))
+		}
+		content := "@echo off\r\n" + fmt.Sprintf("cd /d \"%s\"\r\n", u.Dir) + fmt.Sprintf("%s >> \"%s\" 2>&1\r\n", strings.Join(parts, " "), u.Log)
+		if err := os.MkdirAll(filepath.Dir(p), 0755); err != nil {
+			return err
+		}
+		return os.WriteFile(p, []byte(content), 0644)
 	}
 	return nil
 }
 
-func windowsTaskCommand(u unit) string {
-	parts := make([]string, 0, len(u.Argv))
-	for _, a := range u.Argv {
-		parts = append(parts, quoteArg(a))
+func windowsLauncherPath(u unit) string {
+	dir, err := os.UserConfigDir()
+	if err != nil {
+		return ""
 	}
-	return fmt.Sprintf(`cmd.exe /c cd /d "%s" && %s >> "%s" 2>&1`, u.Dir, strings.Join(parts, " "), u.Log)
+	return filepath.Join(dir, "server-up", u.Key+".cmd")
+}
+
+func windowsTaskCommand(u unit) string {
+	return fmt.Sprintf(`cmd.exe /c "%s"`, windowsLauncherPath(u))
 }
 
 func managerRunning(u unit) bool {
@@ -424,6 +448,9 @@ func managerStart(u unit) error {
 			}
 			return fmt.Errorf("görev tanımı yok: %s", u.Key)
 		}
+		if err := ensureUnitFile(u); err != nil {
+			return err
+		}
 		if err := exec.Command("schtasks", "/Create", "/TN", u.taskName(), "/TR", windowsTaskCommand(u), "/SC", "ONLOGON", "/F").Run(); err != nil {
 			return err
 		}
@@ -467,11 +494,23 @@ func ensureBuilt(s Service) error {
 		return nil
 	}
 	fmt.Printf("%s binary bulunamadı, derleniyor...\n", s.Name)
-	cmd := exec.Command("go", "build", "-o", s.Binary, ".")
+	cmd := exec.Command("go", "build", "-o", binaryFileName(s.Binary), ".")
 	cmd.Dir = s.Dir
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
-	return cmd.Run()
+	if err := cmd.Run(); err != nil {
+		return err
+	}
+	if _, err := os.Stat(s.binPath()); err == nil {
+		return nil
+	}
+	alt := filepath.Join(s.Dir, s.Binary)
+	if alt != s.binPath() {
+		if _, err := os.Stat(alt); err == nil {
+			return os.Rename(alt, s.binPath())
+		}
+	}
+	return fmt.Errorf("derleme sonrası binary bulunamadı: %s", s.binPath())
 }
 
 func startService(s Service) {
