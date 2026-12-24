@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gorilla/websocket"
 	"github.com/skip2/go-qrcode"
 )
 
@@ -78,6 +79,11 @@ type remoteRuntime struct {
 	audioChunks  []string
 	audioSynced  bool
 	micErr       string
+
+	rtcMu      sync.Mutex
+	rtcConn    *websocket.Conn
+	rtcWriteMu sync.Mutex
+	rtcSess    *rtcSession
 }
 
 func remoteEnvBool(key string) (bool, bool) {
