@@ -601,3 +601,15 @@ func (s *annexBSplitter) flush() [][]byte {
 	}
 	return out
 }
+
+type remoteMoveJob struct {
+	params map[string]any
+}
+
+func (r *remoteRuntime) queueMove(ctx context.Context, sessionID string, job remoteMoveJob) {
+	go func() {
+		cctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		_, _, _ = r.execute(cctx, "move", job.params)
+	}()
+}

@@ -3,18 +3,11 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/aes"
-	"crypto/cipher"
-	"crypto/ecdh"
-	"crypto/hkdf"
-	"crypto/rand"
-	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
-	"math"
 	"net/http"
 	"os"
 	"os/exec"
@@ -26,10 +19,6 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
-	"github.com/shirou/gopsutil/v3/cpu"
-	"github.com/shirou/gopsutil/v3/disk"
-	"github.com/shirou/gopsutil/v3/host"
-	"github.com/shirou/gopsutil/v3/mem"
 	"github.com/skip2/go-qrcode"
 )
 
@@ -40,7 +29,6 @@ type remoteState struct {
 	Name         string `json:"name"`
 	MicAllowed   bool   `json:"mic_allowed,omitempty"`
 	PhoneAllowed bool   `json:"phone_allowed,omitempty"`
-	E2EPriv      string `json:"e2e_priv,omitempty"`
 }
 
 type remoteView struct {
@@ -91,24 +79,11 @@ type remoteRuntime struct {
 	audioChunks  []string
 	audioSynced  bool
 	micErr       string
-	moveCh       chan remoteMoveJob
-	rtcMu        sync.Mutex
-	rtcConn      *websocket.Conn
-	rtcWriteMu   sync.Mutex
-	rtcSess      *rtcSession
-	pushMu       sync.Mutex
-	pushRunning  bool
-	pushGen      int64
-	e2ePriv      *ecdh.PrivateKey
-	e2eKey       []byte
-	e2eMobilePub string
-	e2eCheckedAt time.Time
-	messageCreds func(platform string) (string, string)
-}
 
-type remoteMoveJob struct {
-	id     string
-	params map[string]any
+	rtcMu      sync.Mutex
+	rtcConn    *websocket.Conn
+	rtcWriteMu sync.Mutex
+	rtcSess    *rtcSession
 }
 
 func remoteEnvBool(key string) (bool, bool) {
@@ -166,148 +141,9 @@ func newRemoteRuntime(log *slog.Logger) *remoteRuntime {
 		server:  server,
 		name:    name,
 		state:   state,
-		moveCh:  make(chan remoteMoveJob, 1),
 	}
 	r.load()
-	if r.e2ePriv == nil {
-		if priv, err := ecdh.X25519().GenerateKey(rand.Reader); err == nil {
-			r.e2ePriv = priv
-			r.save()
-		}
-	}
 	return r
-}
-
-func (r *remoteRuntime) e2ePublicB64() string {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.e2ePriv == nil {
-		return ""
-	}
-	return base64.StdEncoding.EncodeToString(r.e2ePriv.PublicKey().Bytes())
-}
-
-func (r *remoteRuntime) encryptionKey() []byte {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if len(r.e2eKey) == 0 {
-		return nil
-	}
-	key := make([]byte, len(r.e2eKey))
-	copy(key, r.e2eKey)
-	return key
-}
-
-func (r *remoteRuntime) setMobileE2EPub(value string) {
-	value = strings.TrimSpace(value)
-	if value == "" {
-		return
-	}
-	r.mu.Lock()
-	if value == r.e2eMobilePub || r.e2ePriv == nil {
-		r.mu.Unlock()
-		return
-	}
-	priv := r.e2ePriv
-	r.mu.Unlock()
-	pubBytes, err := base64.StdEncoding.DecodeString(value)
-	if err != nil {
-		return
-	}
-	pub, err := ecdh.X25519().NewPublicKey(pubBytes)
-	if err != nil {
-		return
-	}
-	shared, err := priv.ECDH(pub)
-	if err != nil {
-		return
-	}
-	key, err := hkdf.Key(sha256.New, shared, make([]byte, 32), "athena-e2e-v1", 32)
-	if err != nil {
-		return
-	}
-	r.mu.Lock()
-	r.e2eMobilePub = value
-	r.e2eKey = key
-	r.mu.Unlock()
-}
-
-func (r *remoteRuntime) refreshE2E(ctx context.Context) {
-	r.mu.Lock()
-	if time.Since(r.e2eCheckedAt) < 10*time.Second {
-		r.mu.Unlock()
-		return
-	}
-	r.e2eCheckedAt = time.Now()
-	r.mu.Unlock()
-	token, _, paired := r.session()
-	if token == "" || !paired {
-		return
-	}
-	out, err := r.get(ctx, "/api/agent/status", token, 10*time.Second)
-	if err != nil {
-		return
-	}
-	if dev, ok := out["device"].(map[string]any); ok {
-		if v, ok := dev["mobile_e2e_pub"].(string); ok {
-			r.setMobileE2EPub(v)
-		}
-	}
-}
-
-func e2eSeal(key, plaintext []byte) ([]byte, error) {
-	block, err := aes.NewCipher(key)
-	if err != nil {
-		return nil, err
-	}
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
-		return nil, err
-	}
-	nonce := make([]byte, gcm.NonceSize())
-	if _, err := rand.Read(nonce); err != nil {
-		return nil, err
-	}
-	return gcm.Seal(nonce, nonce, plaintext, nil), nil
-}
-
-func e2eOpen(key, data []byte) ([]byte, error) {
-	block, err := aes.NewCipher(key)
-	if err != nil {
-		return nil, err
-	}
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
-		return nil, err
-	}
-	if len(data) < gcm.NonceSize() {
-		return nil, fmt.Errorf("kısa şifreli veri")
-	}
-	return gcm.Open(nil, data[:gcm.NonceSize()], data[gcm.NonceSize():], nil)
-}
-
-func (r *remoteRuntime) e2eEncrypt(plaintext []byte) ([]byte, bool) {
-	key := r.encryptionKey()
-	if len(key) == 0 {
-		return plaintext, false
-	}
-	out, err := e2eSeal(key, plaintext)
-	if err != nil {
-		return plaintext, false
-	}
-	return out, true
-}
-
-func (r *remoteRuntime) e2eDecrypt(data []byte) ([]byte, bool) {
-	key := r.encryptionKey()
-	if len(key) == 0 {
-		return data, false
-	}
-	out, err := e2eOpen(key, data)
-	if err != nil {
-		return data, false
-	}
-	return out, true
 }
 
 func remotePath() string {
@@ -341,23 +177,12 @@ func (r *remoteRuntime) load() {
 	r.token = strings.TrimSpace(saved.Token)
 	r.micAllowed = saved.MicAllowed
 	r.phoneAllowed = saved.PhoneAllowed
-	if raw := strings.TrimSpace(saved.E2EPriv); raw != "" {
-		if data, err := base64.StdEncoding.DecodeString(raw); err == nil {
-			if priv, err := ecdh.X25519().NewPrivateKey(data); err == nil {
-				r.e2ePriv = priv
-			}
-		}
-	}
 }
 
 func (r *remoteRuntime) save() {
 	path := remotePath()
 	if path == "" {
 		return
-	}
-	e2ePriv := ""
-	if r.e2ePriv != nil {
-		e2ePriv = base64.StdEncoding.EncodeToString(r.e2ePriv.Bytes())
 	}
 	raw, err := json.MarshalIndent(remoteState{
 		Server:       r.server,
@@ -366,7 +191,6 @@ func (r *remoteRuntime) save() {
 		Name:         r.name,
 		MicAllowed:   r.micAllowed,
 		PhoneAllowed: r.phoneAllowed,
-		E2EPriv:      e2ePriv,
 	}, "", "  ")
 	if err != nil {
 		return
@@ -391,8 +215,6 @@ func (r *remoteRuntime) start(ctx context.Context) {
 	go r.loop(runCtx)
 	go r.audioLoop(runCtx)
 	go r.micLoop(runCtx)
-	go r.moveWorker(runCtx)
-	go r.webrtcSignalLoop(runCtx)
 }
 
 func (r *remoteRuntime) stop() {
@@ -705,11 +527,10 @@ func (r *remoteRuntime) pair(ctx context.Context, force bool) error {
 	token := r.token
 	r.mu.Unlock()
 	out, err := r.post(ctx, "/api/agent/pair", map[string]any{
-		"name":    name,
-		"os":      runtime.GOOS,
-		"ip":      ip,
-		"force":   force,
-		"e2e_pub": r.e2ePublicB64(),
+		"name":  name,
+		"os":    runtime.GOOS,
+		"ip":    ip,
+		"force": force,
 	}, token, 20*time.Second)
 	if err != nil {
 		return err
@@ -738,16 +559,11 @@ func (r *remoteRuntime) checkStatus(ctx context.Context) error {
 	}
 	paired, _ := out["paired"].(bool)
 	name := ""
-	mobilePub := ""
 	if dev, ok := out["device"].(map[string]any); ok {
 		if v, ok := dev["name"].(string); ok {
 			name = strings.TrimSpace(v)
 		}
-		if v, ok := dev["mobile_e2e_pub"].(string); ok {
-			mobilePub = v
-		}
 	}
-	r.setMobileE2EPub(mobilePub)
 	r.mu.Lock()
 	if name != "" {
 		r.name = name
@@ -820,7 +636,6 @@ func (r *remoteRuntime) loop(ctx context.Context) {
 		r.lastSeen = time.Now()
 		needsAudioSync := !r.audioSynced
 		r.mu.Unlock()
-		r.refreshE2E(ctx)
 		if needsAudioSync {
 			_ = r.syncAudioPolicy(ctx)
 		}
@@ -848,248 +663,25 @@ func (r *remoteRuntime) poll(ctx context.Context) error {
 		id, _ := cmd["id"].(string)
 		action, _ := cmd["action"].(string)
 		params, _ := cmd["params"].(map[string]any)
-		if enc, ok := params["enc"].(string); ok && strings.TrimSpace(enc) != "" {
-			if raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(enc)); err == nil {
-				if plain, done := r.e2eDecrypt(raw); done {
-					var decodedParams map[string]any
-					if json.Unmarshal(plain, &decodedParams) == nil {
-						params = decodedParams
-					}
-				}
+		cctx, cancel := context.WithTimeout(ctx, 40*time.Second)
+		okResult, output, data := r.execute(cctx, action, params)
+		cancel()
+		if id != "" {
+			if err := r.result(ctx, token, id, okResult, output, data); err != nil {
+				r.fail(err)
 			}
 		}
-		if strings.EqualFold(strings.TrimSpace(action), "mouse") && remoteMouseMove(params) {
-			r.queueMove(ctx, token, remoteMoveJob{id: id, params: params})
-			continue
-		}
-		go r.run(ctx, token, id, action, params)
 	}
 	return nil
 }
 
-func remoteMouseMove(params map[string]any) bool {
-	if remoteBool(params, "click") {
-		return false
-	}
-	switch strings.ToLower(remoteString(params, "action")) {
-	case "", "move":
-		return true
-	}
-	return false
-}
-
-func (r *remoteRuntime) queueMove(ctx context.Context, token string, job remoteMoveJob) {
-	select {
-	case r.moveCh <- job:
-		return
-	default:
-	}
-	select {
-	case old := <-r.moveCh:
-		if old.id != "" {
-			go func() { _ = r.result(ctx, token, old.id, true, "superseded", "") }()
-		}
-	default:
-	}
-	select {
-	case r.moveCh <- job:
-	default:
-	}
-}
-
-func (r *remoteRuntime) moveWorker(ctx context.Context) {
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case job := <-r.moveCh:
-			token, _, _ := r.session()
-			cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-			okResult, output, data := r.execute(cctx, "mouse", job.params)
-			cancel()
-			if job.id != "" && token != "" {
-				_ = r.result(ctx, token, job.id, okResult, output, data)
-			}
-		}
-	}
-}
-
-func (r *remoteRuntime) startScreenPush() {
-	r.mu.Lock()
-	ctx := r.ctx
-	r.mu.Unlock()
-	if ctx == nil {
-		return
-	}
-	r.pushMu.Lock()
-	if r.pushRunning {
-		r.pushMu.Unlock()
-		return
-	}
-	r.pushRunning = true
-	r.pushGen++
-	gen := r.pushGen
-	r.pushMu.Unlock()
-	go r.screenPushLoop(ctx, gen)
-}
-
-func (r *remoteRuntime) stopScreenPush() {
-	r.pushMu.Lock()
-	r.pushRunning = false
-	r.pushGen++
-	r.pushMu.Unlock()
-}
-
-func (r *remoteRuntime) pushActive(gen int64) bool {
-	r.pushMu.Lock()
-	defer r.pushMu.Unlock()
-	return r.pushRunning && r.pushGen == gen
-}
-
-func (r *remoteRuntime) frameWatching(ctx context.Context) bool {
-	token, _, _ := r.session()
-	if token == "" {
-		return true
-	}
-	out, err := r.get(ctx, "/api/agent/frame", token, 5*time.Second)
-	if err != nil {
-		return true
-	}
-	watching, _ := out["watching"].(bool)
-	return watching
-}
-
-func (r *remoteRuntime) dialStream(ctx context.Context, token string) (*websocket.Conn, int, error) {
-	url := r.server
-	if strings.HasPrefix(url, "https://") {
-		url = "wss://" + strings.TrimPrefix(url, "https://")
-	} else if strings.HasPrefix(url, "http://") {
-		url = "ws://" + strings.TrimPrefix(url, "http://")
-	}
-	header := http.Header{}
-	if token != "" {
-		header.Set("Authorization", "Bearer "+token)
-	}
-	dialer := websocket.Dialer{HandshakeTimeout: 10 * time.Second}
-	conn, resp, err := dialer.DialContext(ctx, url+"/api/agent/stream", header)
-	status := 0
-	if resp != nil {
-		status = resp.StatusCode
-		if resp.Body != nil {
-			resp.Body.Close()
-		}
-	}
-	return conn, status, err
-}
-
-func (r *remoteRuntime) screenPushLoop(ctx context.Context, gen int64) {
-	started := time.Now()
-	pushes := 0
-	var conn *websocket.Conn
-	wsDisabled := false
-	defer func() {
-		if conn != nil {
-			conn.Close()
-		}
-	}()
-	for r.pushActive(gen) {
-		if ctx.Err() != nil {
-			return
-		}
-		frame, err := controlFrameCapture(ctx, 960, 45, true)
-		if err != nil {
-			sleepContext(ctx, 400*time.Millisecond)
-			continue
-		}
-		token, _, _ := r.session()
-		if token == "" {
-			sleepContext(ctx, 400*time.Millisecond)
-			continue
-		}
-		sent := false
-		if !wsDisabled {
-			if conn == nil {
-				c, status, derr := r.dialStream(ctx, token)
-				if derr == nil {
-					conn = c
-				} else if status == http.StatusNotFound {
-					wsDisabled = true
-				} else {
-					sleepContext(ctx, 300*time.Millisecond)
-					continue
-				}
-			}
-			if conn != nil {
-				wire := frame.Data
-				if enc, done := r.e2eEncrypt(wire); done {
-					wire = enc
-				}
-				conn.SetWriteDeadline(time.Now().Add(3 * time.Second))
-				if werr := conn.WriteMessage(websocket.BinaryMessage, wire); werr != nil {
-					conn.Close()
-					conn = nil
-					sleepContext(ctx, 200*time.Millisecond)
-					continue
-				}
-				sent = true
-			}
-		}
-		if !sent && wsDisabled {
-			wire := frame.Data
-			if enc, done := r.e2eEncrypt(wire); done {
-				wire = enc
-			}
-			if _, err := r.post(ctx, "/api/agent/frame", map[string]any{"data": base64.StdEncoding.EncodeToString(wire)}, token, 15*time.Second); err != nil {
-				if strings.Contains(err.Error(), "HTTP 404") {
-					break
-				}
-				sleepContext(ctx, 300*time.Millisecond)
-				continue
-			}
-			sent = true
-		}
-		if !sent {
-			continue
-		}
-		pushes++
-		if pushes%25 == 0 && time.Since(started) > 20*time.Second && !r.frameWatching(ctx) {
-			break
-		}
-		sleepContext(ctx, 10*time.Millisecond)
-	}
-	r.pushMu.Lock()
-	if r.pushGen == gen {
-		r.pushRunning = false
-		r.pushGen++
-	}
-	r.pushMu.Unlock()
-}
-
-func (r *remoteRuntime) run(ctx context.Context, token, id, action string, params map[string]any) {
-	cctx, cancel := context.WithTimeout(ctx, 40*time.Second)
-	okResult, output, data := r.execute(cctx, action, params)
-	cancel()
-	if id != "" {
-		if err := r.result(ctx, token, id, okResult, output, data); err != nil {
-			r.fail(err)
-		}
-	}
-}
-
 func (r *remoteRuntime) result(ctx context.Context, token, id string, ok bool, output, data string) error {
-	payload := map[string]any{
+	_, err := r.post(ctx, "/api/result", map[string]any{
 		"id":     id,
 		"ok":     ok,
 		"output": output,
 		"data":   data,
-	}
-	if data != "" {
-		if enc, done := r.e2eEncrypt([]byte(data)); done {
-			payload["data"] = base64.StdEncoding.EncodeToString(enc)
-			payload["enc"] = true
-		}
-	}
-	_, err := r.post(ctx, "/api/result", payload, token, 20*time.Second)
+	}, token, 20*time.Second)
 	return err
 }
 
@@ -1242,32 +834,9 @@ func (r *remoteRuntime) execute(ctx context.Context, action string, params map[s
 		if err != nil {
 			return false, err.Error(), ""
 		}
-		raw := frame.Data
-		if enc, done := r.e2eEncrypt(raw); done {
-			raw = enc
-		}
-		return true, frame.MIME, base64.StdEncoding.EncodeToString(raw)
-	case "screen_start":
-		r.startScreenPush()
+		return true, frame.MIME, base64.StdEncoding.EncodeToString(frame.Data)
+	case "screen_start", "screen_stop":
 		return true, "ok", ""
-	case "screen_stop":
-		r.stopScreenPush()
-		return true, "ok", ""
-	case "sysinfo":
-		return remoteSysinfo(ctx)
-	case "bridge_creds":
-		return r.remoteBridgeCreds()
-	case "message_send":
-		platform := strings.ToLower(strings.TrimSpace(remoteString(params, "platform")))
-		text := strings.TrimSpace(remoteString(params, "text"))
-		target := strings.TrimSpace(remoteString(params, "target"))
-		if text == "" {
-			return false, "mesaj metni gerekli", ""
-		}
-		if err := r.remoteSendMessage(ctx, platform, target, text); err != nil {
-			return false, err.Error(), ""
-		}
-		return true, "gönderildi", ""
 	case "apps":
 		appsCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
 		defer cancel()
@@ -1378,16 +947,6 @@ func (r *remoteRuntime) execute(ctx context.Context, action string, params map[s
 			return false, err.Error(), ""
 		}
 		return true, message, ""
-	case "open_url":
-		browser, berr := NewBrowser()
-		if berr != nil {
-			return false, berr.Error(), ""
-		}
-		opened, err := browser.OpenURL(ctx, remoteString(params, "url"), "")
-		if err != nil {
-			return false, err.Error(), ""
-		}
-		return true, opened + " açıldı.", ""
 	case "close_app":
 		name := remoteString(params, "name")
 		if name == "" {
@@ -1423,132 +982,6 @@ func (r *remoteRuntime) execute(ctx context.Context, action string, params map[s
 		return false, "bu işlem desteklenmiyor", ""
 	}
 	return false, "desteklenmeyen işlem: " + action, ""
-}
-
-func remoteSampleCPUPercent(ctx context.Context) (float64, error) {
-	first, err := cpu.TimesWithContext(ctx, false)
-	if err != nil || len(first) == 0 {
-		return 0, fmt.Errorf("cpu times unavailable")
-	}
-	select {
-	case <-ctx.Done():
-		return 0, ctx.Err()
-	case <-time.After(700 * time.Millisecond):
-	}
-	second, err := cpu.TimesWithContext(ctx, false)
-	if err != nil || len(second) == 0 {
-		return 0, fmt.Errorf("cpu times unavailable")
-	}
-	totalDelta := second[0].Total() - first[0].Total()
-	if totalDelta <= 0 {
-		return 0, nil
-	}
-	idleDelta := second[0].Idle - first[0].Idle
-	percent := (1 - idleDelta/totalDelta) * 100
-	if percent < 0 {
-		percent = 0
-	}
-	if percent > 100 {
-		percent = 100
-	}
-	return math.Round(percent*10) / 10, nil
-}
-
-func remoteSysinfo(ctx context.Context) (bool, string, string) {
-	info := map[string]any{"os": runtime.GOOS}
-	if hostInfo, err := host.InfoWithContext(ctx); err == nil && hostInfo != nil {
-		info["hostname"] = hostInfo.Hostname
-		info["uptimeSeconds"] = int64(hostInfo.Uptime)
-	}
-	if percent, err := remoteSampleCPUPercent(ctx); err == nil {
-		info["cpuPercent"] = percent
-	}
-	if models, err := cpu.InfoWithContext(ctx); err == nil && len(models) > 0 {
-		info["cpuModel"] = strings.TrimSpace(models[0].ModelName)
-		info["cpuCores"] = len(models)
-	}
-	if vm, err := mem.VirtualMemoryWithContext(ctx); err == nil && vm != nil {
-		info["ramTotal"] = vm.Total
-		info["ramUsed"] = vm.Used
-		info["ramPercent"] = vm.UsedPercent
-	}
-	root := "/"
-	if runtime.GOOS == "windows" {
-		root = `C:\`
-	}
-	if usage, err := disk.UsageWithContext(ctx, root); err == nil && usage != nil {
-		info["diskPath"] = usage.Path
-		info["diskTotal"] = usage.Total
-		info["diskUsed"] = usage.Used
-		info["diskPercent"] = usage.UsedPercent
-	}
-	return true, "", remoteData(info)
-}
-
-func (r *remoteRuntime) remoteBridgeCreds() (bool, string, string) {
-	creds := map[string]string{}
-	if r.messageCreds != nil {
-		if token, target := r.messageCreds("telegram"); token != "" || target != "" {
-			creds["telegramToken"] = token
-			creds["telegramChat"] = target
-		}
-		if token, target := r.messageCreds("slack"); token != "" || target != "" {
-			creds["slackToken"] = token
-			creds["slackChannel"] = target
-		}
-	}
-	if len(creds) == 0 {
-		creds["telegramToken"] = os.Getenv("TELEGRAM_BOT_TOKEN")
-		creds["telegramChat"] = os.Getenv("TELEGRAM_CHAT_ID")
-		creds["slackToken"] = os.Getenv("SLACK_BOT_TOKEN")
-		creds["slackChannel"] = os.Getenv("SLACK_CHANNEL_ID")
-	}
-	return true, "", remoteData(creds)
-}
-
-func (r *remoteRuntime) remoteSendMessage(ctx context.Context, platform, target, text string) error {
-	creds := func(p string) (string, string) {
-		if r.messageCreds != nil {
-			if token, dest := r.messageCreds(p); token != "" || dest != "" {
-				return token, dest
-			}
-		}
-		switch p {
-		case "telegram":
-			return os.Getenv("TELEGRAM_BOT_TOKEN"), os.Getenv("TELEGRAM_CHAT_ID")
-		case "slack":
-			return os.Getenv("SLACK_BOT_TOKEN"), os.Getenv("SLACK_CHANNEL_ID")
-		}
-		return "", ""
-	}
-	switch platform {
-	case "telegram":
-		token, chatID := creds("telegram")
-		token = strings.TrimSpace(token)
-		if strings.TrimSpace(target) != "" {
-			chatID = strings.TrimSpace(target)
-		} else {
-			chatID = strings.TrimSpace(chatID)
-		}
-		if token == "" || chatID == "" {
-			return fmt.Errorf("Telegram bağlı değil: TELEGRAM_BOT_TOKEN ve TELEGRAM_CHAT_ID ayarlanmamış")
-		}
-		return SendTelegramMessage(ctx, token, chatID, text)
-	case "slack":
-		token, channel := creds("slack")
-		token = strings.TrimSpace(token)
-		if strings.TrimSpace(target) != "" {
-			channel = strings.TrimSpace(target)
-		} else {
-			channel = strings.TrimSpace(channel)
-		}
-		if token == "" || channel == "" {
-			return fmt.Errorf("Slack bağlı değil: SLACK_BOT_TOKEN ve SLACK_CHANNEL_ID ayarlanmamış")
-		}
-		return SendSlackMessage(ctx, token, channel, text)
-	default:
-		return fmt.Errorf("geçersiz platform")
-	}
 }
 
 func remoteMouse(ctx context.Context, params map[string]any, forceClick bool) (string, error) {
