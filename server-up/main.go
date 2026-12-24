@@ -25,6 +25,8 @@ func main() {
 		printStatus(root)
 	case "tunnel":
 		tunnelCommand(root)
+	case "tailscale":
+		tailscaleCommand(root)
 	case "guide", "cloudflare", "yardim", "yardım":
 		cfg := loadConfig()
 		printPorts(root)
@@ -92,5 +94,6 @@ Komutlar:
   go run ./server-up down     Hepsini durdurur
   go run ./server-up status   Durum, portlar ve web adresleri
   go run ./server-up tunnel   Domain/subdomain sorar, Cloudflare yapılandırmasını günceller, tunnel'ı başlatır
+  go run ./server-up tailscale  Tailscale kurulum rehberi, IP sorar, bağlantıyı kurar ve test eder
   go run ./server-up guide    Sadece Cloudflare bağlantı açıklamasını gösterir`)
 }
