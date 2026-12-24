@@ -93,11 +93,6 @@ func runAttached(name string, args ...string) error {
 	return cmd.Run()
 }
 
-func askYes(prompt string) bool {
-	ans := strings.ToLower(askLine(prompt))
-	return ans != "h" && ans != "hayır" && ans != "hayir" && ans != "no"
-}
-
 func firstLine(s string) string {
 	return strings.TrimSpace(strings.SplitN(s, "\n", 2)[0])
 }
@@ -140,25 +135,16 @@ func installTailscale() bool {
 	switch runtime.GOOS {
 	case "darwin":
 		if brew, err := exec.LookPath("brew"); err == nil {
-			if askYes("Tailscale Homebrew ile kurulsun mu? [E/h]: ") {
-				return runAttached(brew, "install", "--cask", "tailscale") == nil
-			}
-			return false
+			return runAttached(brew, "install", "--cask", "tailscale") == nil
 		}
 		fmt.Println("macOS için indirin: https://tailscale.com/download/macos")
 		fmt.Println("İndirilen paketi kurup Tailscale uygulamasından giriş yapın.")
 		return false
 	case "linux":
-		if askYes("Tailscale şimdi kurulsun mu? [E/h]: ") {
-			return runAttached("sh", "-c", "curl -fsSL https://tailscale.com/install.sh | sh") == nil
-		}
-		return false
+		return runAttached("sh", "-c", "curl -fsSL https://tailscale.com/install.sh | sh") == nil
 	case "windows":
 		if winget, err := exec.LookPath("winget"); err == nil {
-			if askYes("Tailscale winget ile kurulsun mu? [E/h]: ") {
-				return runAttached(winget, "install", "-e", "--id", "Tailscale.Tailscale", "--accept-package-agreements", "--accept-source-agreements") == nil
-			}
-			return false
+			return runAttached(winget, "install", "-e", "--id", "Tailscale.Tailscale", "--accept-package-agreements", "--accept-source-agreements") == nil
 		}
 		fmt.Println("Windows için indirin: https://tailscale.com/download/windows")
 		return false
@@ -204,15 +190,13 @@ func tailscaleCommand(root string) {
 	fmt.Println()
 	bin := tailscaleBinary()
 	if bin == "" {
-		fmt.Println("Tailscale kurulu değil.")
-		if askYes("Tailscale şimdi kurulsun mu? [E/h]: ") {
-			installTailscale()
-			bin = tailscaleBinary()
-		}
-		if bin == "" {
-			fmt.Println("Kurulum tamamlanınca tekrar deneyin: go run ./server-up tailscale")
-			return
-		}
+		fmt.Println("Tailscale kurulu değil, otomatik kuruluyor...")
+		installTailscale()
+		bin = tailscaleBinary()
+	}
+	if bin == "" {
+		fmt.Println("Kurulum tamamlanınca tekrar deneyin: go run ./server-up tailscale")
+		return
 	}
 	if out, err := runTailscale(bin, "version"); err == nil && firstLine(out) != "" {
 		fmt.Printf("Tailscale sürümü: %s\n", firstLine(out))
@@ -224,22 +208,24 @@ func tailscaleCommand(root string) {
 		fmt.Println()
 	}
 	if statusErr != nil {
-		fmt.Println("Tailscale bağlı görünmüyor.")
-		if askYes("tailscale up çalıştırılsın mı? [E/h]: ") {
-			_ = runAttached(bin, "up")
-			status, statusErr = runTailscale(bin, "status")
-			fmt.Println("Güncel durum:")
-			fmt.Print(status)
-			if !strings.HasSuffix(status, "\n") {
-				fmt.Println()
-			}
-			if statusErr != nil {
-				fmt.Println("Bağlantı kurulamadı. Girişi tamamlayıp tekrar deneyin: go run ./server-up tailscale")
-				return
-			}
+		fmt.Println("Tailscale bağlı görünmüyor, otomatik bağlanılıyor...")
+		_ = runAttached(bin, "up")
+		status, statusErr = runTailscale(bin, "status")
+		fmt.Println("Güncel durum:")
+		fmt.Print(status)
+		if !strings.HasSuffix(status, "\n") {
+			fmt.Println()
+		}
+		if statusErr != nil {
+			fmt.Println("Bağlantı kurulamadı. Girişi tamamlayıp tekrar deneyin: go run ./server-up tailscale")
+			return
 		}
 	}
 	detected := tailscaleIPv4(bin)
+	for i := 0; detected == "" && i < 5; i++ {
+		time.Sleep(time.Second)
+		detected = tailscaleIPv4(bin)
+	}
 	def := detected
 	if def == "" {
 		def = loadTailscaleIP()
@@ -290,16 +276,14 @@ func tailscaleCommand(root string) {
 		}
 	}
 	if !allOK {
-		fmt.Println("Bazı servisler Tailscale IP üzerinden cevap vermiyor.")
-		if askYes("Servisler şimdi başlatılsın mı? [E/h]: ") {
-			for _, s := range services(root) {
-				startService(s)
-			}
-			fmt.Println("Tekrar kontrol:")
-			for _, s := range services(root) {
-				url := fmt.Sprintf("http://%s:%d%s", ip, s.Port, s.HealthPath)
-				fmt.Printf("%s %s\n", mark(checkURL(url)), s.Name)
-			}
+		fmt.Println("Bazı servisler cevap vermiyor, otomatik başlatılıyor...")
+		for _, s := range services(root) {
+			startService(s)
+		}
+		fmt.Println("Tekrar kontrol:")
+		for _, s := range services(root) {
+			url := fmt.Sprintf("http://%s:%d%s", ip, s.Port, s.HealthPath)
+			fmt.Printf("%s %s\n", mark(checkURL(url)), s.Name)
 		}
 	}
 	fmt.Println()
