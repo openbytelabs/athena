@@ -1,0 +1,6 @@
+caracas.yigitkabak.tr {
+	tls {
+		dns cloudflare {env.CF_API_TOKEN}
+	}
+	reverse_proxy {$CARACAS_UPSTREAM:127.0.0.1:6060}
+}

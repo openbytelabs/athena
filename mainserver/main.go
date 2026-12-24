@@ -75,6 +75,7 @@ type Config struct {
 	TLSKey             string
 	TrustProxy         bool
 	UserTokenTTL       time.Duration
+	RefreshTokenTTL    time.Duration
 	RateLimit          int
 	AuthRateLimit      int
 	NodeRateLimit      int
@@ -130,6 +131,7 @@ func loadConfig() *Config {
 		TLSKey:             strings.TrimSpace(os.Getenv("MAIN_TLS_KEY")),
 		TrustProxy:         envBool("MAIN_TRUST_PROXY", false),
 		UserTokenTTL:       envDuration("MAIN_USER_TOKEN_TTL", 24*time.Hour),
+		RefreshTokenTTL:    envDuration("MAIN_REFRESH_TOKEN_TTL", 30*24*time.Hour),
 		RateLimit:          envInt("MAIN_RATE_LIMIT", 600),
 		AuthRateLimit:      envInt("MAIN_AUTH_RATE_LIMIT", 20),
 		NodeRateLimit:      envInt("MAIN_NODE_RATE_LIMIT", 240),

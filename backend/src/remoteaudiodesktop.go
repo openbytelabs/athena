@@ -128,6 +128,7 @@ func (a *audioBridge) warn(err error) {
 
 func (r *remoteRuntime) micLoop(ctx context.Context) {
 	var cancel context.CancelFunc
+	lastListening := false
 	defer func() {
 		if cancel != nil {
 			cancel()
@@ -141,9 +142,12 @@ func (r *remoteRuntime) micLoop(ctx context.Context) {
 		allowed := r.micAllowed
 		r.mu.Unlock()
 		_, _, paired := r.session()
-		listening := false
+		listening := lastListening
 		if allowed && paired {
-			listening = r.audioListenerListening(ctx)
+			if value, ok := r.audioListenerListening(ctx); ok {
+				listening = value
+				lastListening = value
+			}
 		}
 		if allowed && paired && listening {
 			if cancel == nil {
@@ -159,46 +163,61 @@ func (r *remoteRuntime) micLoop(ctx context.Context) {
 	}
 }
 
-func (r *remoteRuntime) audioListenerListening(ctx context.Context) bool {
+func (r *remoteRuntime) audioListenerListening(ctx context.Context) (bool, bool) {
 	token, _, paired := r.session()
 	if token == "" || !paired {
-		return false
+		return false, false
 	}
 	out, err := r.get(ctx, "/api/agent/audio/listener", token, 8*time.Second)
 	if err != nil {
-		// Keep capturing on transient relay errors; the policy flag still gates it.
-		return true
+		return false, false
 	}
 	if listening, ok := out["listening"].(bool); ok {
-		return listening
+		return listening, true
 	}
-	return true
+	return true, true
+}
+
+func micFailureSleep(ctx context.Context, failures int) {
+	delay := time.Duration(failures) * 15 * time.Second
+	if delay < 15*time.Second {
+		delay = 15 * time.Second
+	}
+	if delay > 60*time.Second {
+		delay = 60 * time.Second
+	}
+	sleepContext(ctx, delay)
 }
 
 func (r *remoteRuntime) captureMic(ctx context.Context) {
+	failures := 0
 	for ctx.Err() == nil {
 		cmd, err := micCaptureCommand(ctx)
 		if err != nil {
 			r.setMicError(err.Error())
 			desktopAudio.warn(err)
-			sleepContext(ctx, 5*time.Second)
+			failures++
+			micFailureSleep(ctx, failures)
 			continue
 		}
 		stdout, err := cmd.StdoutPipe()
 		if err != nil {
 			r.setMicError(err.Error())
 			desktopAudio.warn(err)
-			sleepContext(ctx, 3*time.Second)
+			failures++
+			micFailureSleep(ctx, failures)
 			continue
 		}
 		if err := cmd.Start(); err != nil {
 			r.setMicError(err.Error())
 			desktopAudio.warn(err)
-			sleepContext(ctx, 5*time.Second)
+			failures++
+			micFailureSleep(ctx, failures)
 			continue
 		}
+		startedAt := time.Now()
 		r.setMicError("")
-		buf := make([]byte, 3200) // 100 ms of 16 kHz mono PCM16
+		buf := make([]byte, 3200)
 		for ctx.Err() == nil {
 			n, readErr := io.ReadFull(stdout, buf)
 			if n > 0 {
@@ -217,7 +236,13 @@ func (r *remoteRuntime) captureMic(ctx context.Context) {
 		}
 		_ = cmd.Wait()
 		if ctx.Err() == nil {
-			sleepContext(ctx, 2*time.Second)
+			if time.Since(startedAt) < 10*time.Second {
+				failures++
+				micFailureSleep(ctx, failures)
+			} else {
+				failures = 0
+				sleepContext(ctx, 2*time.Second)
+			}
 		}
 	}
 }

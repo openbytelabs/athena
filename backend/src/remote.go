@@ -84,6 +84,11 @@ type remoteRuntime struct {
 	rtcConn    *websocket.Conn
 	rtcWriteMu sync.Mutex
 	rtcSess    *rtcSession
+
+	pushMu      sync.Mutex
+	pushRunning bool
+	pushGen     int64
+	moveCh      chan remoteMoveJob
 }
 
 func remoteEnvBool(key string) (bool, bool) {
@@ -141,6 +146,7 @@ func newRemoteRuntime(log *slog.Logger) *remoteRuntime {
 		server:  server,
 		name:    name,
 		state:   state,
+		moveCh:  make(chan remoteMoveJob, 1),
 	}
 	r.load()
 	return r
@@ -215,6 +221,8 @@ func (r *remoteRuntime) start(ctx context.Context) {
 	go r.loop(runCtx)
 	go r.audioLoop(runCtx)
 	go r.micLoop(runCtx)
+	go r.moveWorker(runCtx)
+	go r.webrtcSignalLoop(runCtx)
 }
 
 func (r *remoteRuntime) stop() {
@@ -369,6 +377,12 @@ func (r *remoteRuntime) refreshPairing() error {
 	if err := r.pair(ctx, true); err != nil {
 		r.fail(err)
 		return err
+	}
+	if r.snapshot().Code == "" {
+		if err := r.pair(ctx, true); err != nil {
+			r.fail(err)
+			return err
+		}
 	}
 	if r.snapshot().Code != "" {
 		r.watchPairing(ctx)
@@ -663,14 +677,25 @@ func (r *remoteRuntime) poll(ctx context.Context) error {
 		id, _ := cmd["id"].(string)
 		action, _ := cmd["action"].(string)
 		params, _ := cmd["params"].(map[string]any)
-		cctx, cancel := context.WithTimeout(ctx, 40*time.Second)
-		okResult, output, data := r.execute(cctx, action, params)
-		cancel()
-		if id != "" {
-			if err := r.result(ctx, token, id, okResult, output, data); err != nil {
-				r.fail(err)
+		if action == "mouse" && remoteMouseMove(params) {
+			r.queueMove(ctx, "", remoteMoveJob{params: params})
+			if id != "" {
+				if err := r.result(ctx, token, id, true, "ok", ""); err != nil {
+					r.fail(err)
+				}
 			}
+			continue
 		}
+		go func(id, action string, params map[string]any) {
+			cctx, cancel := context.WithTimeout(ctx, 40*time.Second)
+			defer cancel()
+			okResult, output, data := r.execute(cctx, action, params)
+			if id != "" {
+				if err := r.result(ctx, token, id, okResult, output, data); err != nil {
+					r.fail(err)
+				}
+			}
+		}(id, action, params)
 	}
 	return nil
 }
@@ -743,6 +768,152 @@ func remoteInt(params map[string]any, key string, def int) int {
 		return int(v)
 	}
 	return def
+}
+
+func (r *remoteRuntime) startScreenPush() {
+	r.mu.Lock()
+	ctx := r.ctx
+	r.mu.Unlock()
+	if ctx == nil {
+		return
+	}
+	r.pushMu.Lock()
+	if r.pushRunning {
+		r.pushMu.Unlock()
+		return
+	}
+	r.pushRunning = true
+	r.pushGen++
+	gen := r.pushGen
+	r.pushMu.Unlock()
+	go r.screenPushLoop(ctx, gen)
+}
+
+func (r *remoteRuntime) stopScreenPush() {
+	r.pushMu.Lock()
+	r.pushRunning = false
+	r.pushGen++
+	r.pushMu.Unlock()
+}
+
+func (r *remoteRuntime) pushActive(gen int64) bool {
+	r.pushMu.Lock()
+	defer r.pushMu.Unlock()
+	return r.pushRunning && r.pushGen == gen
+}
+
+func (r *remoteRuntime) frameWatching(ctx context.Context) bool {
+	token, _, _ := r.session()
+	if token == "" {
+		return true
+	}
+	out, err := r.get(ctx, "/api/agent/frame", token, 5*time.Second)
+	if err != nil {
+		return true
+	}
+	watching, _ := out["watching"].(bool)
+	return watching
+}
+
+func (r *remoteRuntime) dialStream(ctx context.Context, token string) (*websocket.Conn, int, error) {
+	r.mu.Lock()
+	server := r.server
+	r.mu.Unlock()
+	url := server
+	if strings.HasPrefix(url, "https://") {
+		url = "wss://" + strings.TrimPrefix(url, "https://")
+	} else if strings.HasPrefix(url, "http://") {
+		url = "ws://" + strings.TrimPrefix(url, "http://")
+	}
+	header := http.Header{}
+	if token != "" {
+		header.Set("Authorization", "Bearer "+token)
+	}
+	dialer := websocket.Dialer{HandshakeTimeout: 10 * time.Second}
+	conn, resp, err := dialer.DialContext(ctx, strings.TrimRight(url, "/")+"/api/agent/stream", header)
+	status := 0
+	if resp != nil {
+		status = resp.StatusCode
+		if resp.Body != nil {
+			resp.Body.Close()
+		}
+	}
+	return conn, status, err
+}
+
+func (r *remoteRuntime) screenPushLoop(ctx context.Context, gen int64) {
+	started := time.Now()
+	pushes := 0
+	var conn *websocket.Conn
+	wsDisabled := false
+	defer func() {
+		if conn != nil {
+			conn.Close()
+		}
+	}()
+	for r.pushActive(gen) {
+		if ctx.Err() != nil {
+			return
+		}
+		frame, err := controlFrameCapture(ctx, 960, 45, true)
+		if err != nil {
+			sleepContext(ctx, 400*time.Millisecond)
+			continue
+		}
+		token, _, _ := r.session()
+		if token == "" {
+			sleepContext(ctx, 400*time.Millisecond)
+			continue
+		}
+		sent := false
+		if !wsDisabled {
+			if conn == nil {
+				c, status, derr := r.dialStream(ctx, token)
+				if derr == nil {
+					conn = c
+				} else if status == http.StatusNotFound {
+					wsDisabled = true
+				} else {
+					sleepContext(ctx, 300*time.Millisecond)
+					continue
+				}
+			}
+			if conn != nil {
+				conn.SetWriteDeadline(time.Now().Add(3 * time.Second))
+				if werr := conn.WriteMessage(websocket.BinaryMessage, frame.Data); werr != nil {
+					conn.Close()
+					conn = nil
+					sleepContext(ctx, 200*time.Millisecond)
+					continue
+				}
+				sent = true
+			}
+		}
+		if !sent && wsDisabled {
+			if _, err := r.post(ctx, "/api/agent/frame", map[string]any{"data": base64.StdEncoding.EncodeToString(frame.Data)}, token, 15*time.Second); err != nil {
+				if strings.Contains(err.Error(), "HTTP 404") {
+					break
+				}
+				sleepContext(ctx, 300*time.Millisecond)
+				continue
+			}
+			sent = true
+		}
+		if !sent {
+			continue
+		}
+		pushes++
+		if pushes%25 == 0 && time.Since(started) > 20*time.Second && !r.frameWatching(ctx) {
+			break
+		}
+		sleepContext(ctx, 10*time.Millisecond)
+	}
+	r.pushMu.Lock()
+	if r.pushGen == gen {
+		r.pushRunning = false
+		r.pushGen++
+	}
+	r.pushMu.Unlock()
 }
 
 func remoteData(v any) string {
@@ -835,7 +1006,11 @@ func (r *remoteRuntime) execute(ctx context.Context, action string, params map[s
 			return false, err.Error(), ""
 		}
 		return true, frame.MIME, base64.StdEncoding.EncodeToString(frame.Data)
-	case "screen_start", "screen_stop":
+	case "screen_start":
+		r.startScreenPush()
+		return true, "ok", ""
+	case "screen_stop":
+		r.stopScreenPush()
 		return true, "ok", ""
 	case "apps":
 		appsCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
@@ -947,6 +1122,16 @@ func (r *remoteRuntime) execute(ctx context.Context, action string, params map[s
 			return false, err.Error(), ""
 		}
 		return true, message, ""
+	case "open_url":
+		browser, berr := NewBrowser()
+		if berr != nil {
+			return false, berr.Error(), ""
+		}
+		opened, err := browser.OpenURL(ctx, remoteString(params, "url"), "")
+		if err != nil {
+			return false, err.Error(), ""
+		}
+		return true, opened + " açıldı.", ""
 	case "close_app":
 		name := remoteString(params, "name")
 		if name == "" {
@@ -1086,12 +1271,12 @@ func (s *Server) remoteQR(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 409, "uzaktan kontrol kapalı")
 		return
 	}
+	if view.Code == "" {
+		_ = s.remote.refreshPairing()
+		view = s.remote.snapshot()
+	}
 	if !view.QR || view.Code == "" {
-		if view.Paired {
-			writeErr(w, 409, "cihaz zaten eşleşmiş")
-		} else {
-			writeErr(w, 409, "eşleştirme kodu hazır değil")
-		}
+		writeErr(w, 409, "eşleştirme kodu hazır değil")
 		return
 	}
 	payload, _ := json.Marshal(map[string]any{

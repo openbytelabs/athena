@@ -2,7 +2,9 @@ package main
 
 import (
 	"crypto/subtle"
+	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -361,17 +363,18 @@ func (a *App) handleRegister(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "could not create user")
 		return
 	}
-	token, sess, err := a.store.CreateSession(user.ID, client.ID, a.cfg.UserTokenTTL)
+	token, sess, err := a.store.CreateSession(user.ID, client.ID, a.cfg.UserTokenTTL, a.cfg.RefreshTokenTTL)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "could not create session")
 		return
 	}
 	a.log.Info("user registered", "user_id", user.ID, "client_id", client.ID)
 	writeJSON(w, http.StatusCreated, map[string]any{
-		"user":         toUserView(user),
-		"access_token": token,
-		"token_type":   "Bearer",
-		"expires_at":   sess.ExpiresAt,
+		"user":          toUserView(user),
+		"access_token":  token,
+		"refresh_token": sess.RefreshToken,
+		"token_type":    "Bearer",
+		"expires_at":    sess.ExpiresAt,
 	})
 }
 
@@ -405,17 +408,18 @@ func (a *App) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusForbidden, "user disabled")
 		return
 	}
-	token, sess, err := a.store.CreateSession(user.ID, client.ID, a.cfg.UserTokenTTL)
+	token, sess, err := a.store.CreateSession(user.ID, client.ID, a.cfg.UserTokenTTL, a.cfg.RefreshTokenTTL)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "could not create session")
 		return
 	}
 	a.store.TouchUser(user.ID)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"user":         toUserView(user),
-		"access_token": token,
-		"token_type":   "Bearer",
-		"expires_at":   sess.ExpiresAt,
+		"user":          toUserView(user),
+		"access_token":  token,
+		"refresh_token": sess.RefreshToken,
+		"token_type":    "Bearer",
+		"expires_at":    sess.ExpiresAt,
 	})
 }
 
@@ -441,20 +445,40 @@ func (a *App) handleMe(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) handleRefresh(w http.ResponseWriter, r *http.Request) {
-	user, sess, ok := a.auth.RequireUser(w, r)
-	if !ok {
-		return
+	var req struct {
+		RefreshToken string `json:"refresh_token"`
+	}
+	if r.ContentLength > 0 {
+		raw, _ := io.ReadAll(io.LimitReader(r.Body, 16<<10))
+		_ = json.Unmarshal(raw, &req)
+	}
+	var user *User
+	var sess *Session
+	if strings.TrimSpace(req.RefreshToken) != "" {
+		s2, u2, err := a.store.GetSessionByRefreshToken(req.RefreshToken)
+		if err != nil {
+			writeErr(w, http.StatusUnauthorized, "invalid or expired refresh token")
+			return
+		}
+		sess, user = s2, u2
+	} else {
+		u2, s2, ok := a.auth.RequireUser(w, r)
+		if !ok {
+			return
+		}
+		user, sess = u2, s2
 	}
 	a.store.RevokeSessionByHash(sess.TokenHash)
-	token, next, err := a.store.CreateSession(user.ID, sess.ClientID, a.cfg.UserTokenTTL)
+	token, next, err := a.store.CreateSession(user.ID, sess.ClientID, a.cfg.UserTokenTTL, a.cfg.RefreshTokenTTL)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "could not refresh session")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"access_token": token,
-		"token_type":   "Bearer",
-		"expires_at":   next.ExpiresAt,
+		"access_token":  token,
+		"refresh_token": next.RefreshToken,
+		"token_type":    "Bearer",
+		"expires_at":    next.ExpiresAt,
 	})
 }
 
@@ -531,18 +555,19 @@ func (a *App) handleIssueUserToken(w http.ResponseWriter, r *http.Request) {
 	if req.TTLHours > 0 && req.TTLHours <= 24*365 {
 		ttl = time.Duration(req.TTLHours) * time.Hour
 	}
-	token, sess, err := a.store.CreateSession(user.ID, clientID, ttl)
+	token, sess, err := a.store.CreateSession(user.ID, clientID, ttl, a.cfg.RefreshTokenTTL)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "could not create session")
 		return
 	}
 	a.log.Info("user token issued", "user_id", user.ID, "client_id", clientID)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"access_token": token,
-		"token_type":   "Bearer",
-		"expires_at":   sess.ExpiresAt,
-		"client_id":    clientID,
-		"user_id":      user.ID,
+		"access_token":  token,
+		"refresh_token": sess.RefreshToken,
+		"token_type":    "Bearer",
+		"expires_at":    sess.ExpiresAt,
+		"client_id":     clientID,
+		"user_id":       user.ID,
 	})
 }
 

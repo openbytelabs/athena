@@ -606,10 +606,45 @@ type remoteMoveJob struct {
 	params map[string]any
 }
 
+func remoteMouseMove(params map[string]any) bool {
+	if remoteBool(params, "click") {
+		return false
+	}
+	switch strings.ToLower(remoteString(params, "action")) {
+	case "", "move":
+		return true
+	}
+	return false
+}
+
 func (r *remoteRuntime) queueMove(ctx context.Context, sessionID string, job remoteMoveJob) {
-	go func() {
-		cctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		defer cancel()
-		_, _, _ = r.execute(cctx, "move", job.params)
-	}()
+	if r.moveCh == nil {
+		return
+	}
+	select {
+	case r.moveCh <- job:
+		return
+	default:
+	}
+	select {
+	case <-r.moveCh:
+	default:
+	}
+	select {
+	case r.moveCh <- job:
+	default:
+	}
+}
+
+func (r *remoteRuntime) moveWorker(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case job := <-r.moveCh:
+			cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			_, _, _ = r.execute(cctx, "mouse", job.params)
+			cancel()
+		}
+	}
 }

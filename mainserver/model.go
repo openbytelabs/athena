@@ -101,12 +101,15 @@ type Heartbeat struct {
 }
 
 type Session struct {
-	TokenHash string `json:"token_hash"`
-	UserID    string `json:"user_id"`
-	ClientID  string `json:"client_id"`
-	CreatedAt int64  `json:"created_at"`
-	ExpiresAt int64  `json:"expires_at"`
-	Revoked   bool   `json:"revoked"`
+	TokenHash        string `json:"token_hash"`
+	UserID           string `json:"user_id"`
+	ClientID         string `json:"client_id"`
+	CreatedAt        int64  `json:"created_at"`
+	ExpiresAt        int64  `json:"expires_at"`
+	Revoked          bool   `json:"revoked"`
+	RefreshHash      string `json:"refresh_hash,omitempty"`
+	RefreshExpiresAt int64  `json:"refresh_expires_at,omitempty"`
+	RefreshToken     string `json:"-"`
 }
 
 type Signal struct {
@@ -588,8 +591,9 @@ func (s *Store) RotateClientSecret(id, secretHash string) bool {
 	return true
 }
 
-func (s *Store) CreateSession(userID, clientID string, ttl time.Duration) (string, *Session, error) {
+func (s *Store) CreateSession(userID, clientID string, ttl, refreshTTL time.Duration) (string, *Session, error) {
 	token := newID("uat_", 32)
+	refresh := newID("urt_", 32)
 	sess := &Session{
 		TokenHash: hashToken(token),
 		UserID:    userID,
@@ -597,12 +601,43 @@ func (s *Store) CreateSession(userID, clientID string, ttl time.Duration) (strin
 		CreatedAt: nowUnix(),
 		ExpiresAt: time.Now().Add(ttl).Unix(),
 	}
+	if refreshTTL > 0 {
+		sess.RefreshHash = hashToken(refresh)
+		sess.RefreshExpiresAt = time.Now().Add(refreshTTL).Unix()
+	}
 	s.mu.Lock()
 	s.state.Sessions[sess.TokenHash] = sess
 	s.dirty = true
 	s.mu.Unlock()
 	cp := *sess
+	cp.RefreshToken = refresh
 	return token, &cp, nil
+}
+
+func (s *Store) GetSessionByRefreshToken(token string) (*Session, *User, error) {
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return nil, nil, ErrNotFound
+	}
+	h := hashToken(token)
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	now := nowUnix()
+	for _, sess := range s.state.Sessions {
+		if sess.RefreshHash == "" || sess.RefreshHash != h || sess.Revoked {
+			continue
+		}
+		if sess.RefreshExpiresAt == 0 || sess.RefreshExpiresAt < now {
+			continue
+		}
+		u := s.state.Users[sess.UserID]
+		if u == nil || u.Status != "active" {
+			return nil, nil, ErrNotFound
+		}
+		sc := *sess
+		return &sc, cloneUser(u), nil
+	}
+	return nil, nil, ErrNotFound
 }
 
 func (s *Store) GetSessionByToken(token string) (*Session, *User, error) {
@@ -1025,7 +1060,9 @@ func (s *Store) Prune(now int64) {
 	defer s.mu.Unlock()
 	changed := false
 	for h, sess := range s.state.Sessions {
-		if sess.ExpiresAt < now || sess.Revoked {
+		accessDone := sess.ExpiresAt < now
+		refreshDone := sess.RefreshExpiresAt == 0 || sess.RefreshExpiresAt < now
+		if sess.Revoked || (accessDone && refreshDone) {
 			delete(s.state.Sessions, h)
 			changed = true
 		}
