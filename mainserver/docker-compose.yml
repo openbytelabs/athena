@@ -1,0 +1,84 @@
+name: athena
+
+services:
+  mainserver:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: athena-mainserver:latest
+    container_name: athena-mainserver
+    restart: always
+    init: true
+    stop_grace_period: 15s
+    ports:
+      - "${MAIN_PORT:-7090}:${MAIN_PORT:-7090}"
+    environment:
+      MAIN_ADDR: "0.0.0.0"
+      MAIN_PORT: "${MAIN_PORT:-7090}"
+      MAIN_DATA_DIR: "/data"
+      MAIN_PUBLIC_ADDRESS: "${MAIN_PUBLIC_ADDRESS:-}"
+      MAIN_SEARCH_PROVIDER: "${MAIN_SEARCH_PROVIDER:-auto}"
+      MAIN_SEARCH_API_KEY: "${MAIN_SEARCH_API_KEY:-}"
+      MAIN_MASTER_KEY: "${MAIN_MASTER_KEY:-}"
+      MAIN_FORWARD_TIMEOUT: "${MAIN_FORWARD_TIMEOUT:-120s}"
+      MAIN_MASTER_KEY_FILE: "/data/master.key"
+      MAIN_ENROLLMENT_KEY: "${MAIN_ENROLLMENT_KEY:-}"
+      MAIN_ENROLLMENT_KEY_FILE: "/data/enrollment.key"
+      MAIN_ALLOWED_ORIGINS: "${MAIN_ALLOWED_ORIGINS:-}"
+      MAIN_TRUST_PROXY: "${MAIN_TRUST_PROXY:-false}"
+      MAIN_WEBRTC_ENABLED: "${MAIN_WEBRTC_ENABLED:-true}"
+      MAIN_STUN_URLS: "${MAIN_STUN_URLS:-}"
+      MAIN_TURN_URLS: "${MAIN_TURN_URLS:-}"
+      MAIN_TURN_SECRET: "${MAIN_TURN_SECRET:-}"
+      MAIN_TURN_TTL: "${MAIN_TURN_TTL:-1h}"
+      MAIN_ICE_SERVERS: "${MAIN_ICE_SERVERS:-}"
+      TZ: "${TZ:-Europe/Istanbul}"
+    volumes:
+      - mainserver-data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS \"http://127.0.0.1:$${MAIN_PORT}/health\" >/dev/null"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    read_only: true
+    tmpfs:
+      - /tmp:size=256m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  turn:
+    image: coturn/coturn:4.18.0-alpine
+    container_name: athena-turn
+    restart: always
+    network_mode: host
+    command:
+      - --listening-port=3478
+      - --fingerprint
+      - --lt-cred-mech
+      - --use-auth-secret
+      - --static-auth-secret=${MAIN_TURN_SECRET:-}
+      - --realm=${MAIN_TURN_REALM:-athenaproxy.yigitkabak.tr}
+      - --min-port=49160
+      - --max-port=49200
+      - --stale-nonce=600
+      - --no-cli
+      - --no-multicast-peers
+      - --no-loopback-peers
+      - --log-file=stdout
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  mainserver-data:
+    name: athena-mainserver-data

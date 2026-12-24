@@ -1435,21 +1435,26 @@ func controlOpenPath(ctx context.Context, path string) (string, error) {
 	if !st.IsDir() {
 		return OpenFilePath(ctx, full)
 	}
+	cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
 	var cmd *exec.Cmd
 	switch runtime.GOOS {
 	case "darwin":
-		cmd = exec.CommandContext(ctx, "open", full)
+		cmd = exec.CommandContext(cctx, "open", full)
 	case "linux":
-		cmd = exec.CommandContext(ctx, "xdg-open", full)
+		cmd = exec.CommandContext(cctx, "xdg-open", full)
 	case "windows":
-		cmd = exec.CommandContext(ctx, "explorer", full)
+		cmd = exec.CommandContext(cctx, "explorer", full)
 	default:
 		return "", fmt.Errorf("desteklenmeyen sistem")
 	}
-	if err := cmd.Start(); err != nil {
-		return "", err
+	if out, err := cmd.CombinedOutput(); err != nil {
+		detail := strings.TrimSpace(string(out))
+		if detail == "" {
+			detail = err.Error()
+		}
+		return "", fmt.Errorf("klasör açılamadı: %s", truncateRunes(detail, 200))
 	}
-	_ = cmd.Process.Release()
 	return "açıldı " + full, nil
 }
 
@@ -1461,21 +1466,26 @@ func controlRevealPath(ctx context.Context, path string) (string, error) {
 	if _, err := os.Stat(full); err != nil {
 		return "", err
 	}
+	cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
 	var cmd *exec.Cmd
 	switch runtime.GOOS {
 	case "darwin":
-		cmd = exec.CommandContext(ctx, "open", "-R", full)
+		cmd = exec.CommandContext(cctx, "open", "-R", full)
 	case "windows":
-		cmd = exec.CommandContext(ctx, "explorer", "/select,"+full)
+		cmd = exec.CommandContext(cctx, "explorer", "/select,"+full)
 	case "linux":
-		cmd = exec.CommandContext(ctx, "xdg-open", filepath.Dir(full))
+		cmd = exec.CommandContext(cctx, "xdg-open", filepath.Dir(full))
 	default:
 		return "", fmt.Errorf("desteklenmeyen sistem")
 	}
-	if err := cmd.Start(); err != nil {
-		return "", err
+	if out, err := cmd.CombinedOutput(); err != nil {
+		detail := strings.TrimSpace(string(out))
+		if detail == "" {
+			detail = err.Error()
+		}
+		return "", fmt.Errorf("konum gösterilemedi: %s", truncateRunes(detail, 200))
 	}
-	_ = cmd.Process.Release()
 	return "gösteriliyor " + full, nil
 }
 

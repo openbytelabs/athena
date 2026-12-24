@@ -27,6 +27,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	linuxcompat "athena/backend/linux"
 	wincompat "athena/backend/windows"
@@ -199,22 +200,25 @@ func (b *Browser) OpenURL(ctx context.Context, rawURL, waitFor string) (string, 
 	if !ok {
 		return "", fmt.Errorf("invalid url")
 	}
+	cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
 	var cmd *exec.Cmd
 	switch runtime.GOOS {
 	case "darwin":
-		cmd = exec.Command("open", clean)
+		cmd = exec.CommandContext(cctx, "open", clean)
 	case "linux":
-		cmd = exec.Command("xdg-open", clean)
+		cmd = exec.CommandContext(cctx, "xdg-open", clean)
 	case "windows":
-		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", clean)
+		cmd = exec.CommandContext(cctx, "rundll32", "url.dll,FileProtocolHandler", clean)
 	default:
 		return "", fmt.Errorf("unsupported os %s", runtime.GOOS)
 	}
-	if err := cmd.Start(); err != nil {
-		return "", err
-	}
-	if err := cmd.Process.Release(); err != nil {
-		return "", err
+	if out, err := cmd.CombinedOutput(); err != nil {
+		detail := strings.TrimSpace(string(out))
+		if detail == "" {
+			detail = err.Error()
+		}
+		return "", fmt.Errorf("url açılamadı: %s", truncateRunes(detail, 200))
 	}
 	return clean, nil
 }
@@ -1424,10 +1428,34 @@ func normApp(s string) string {
 	return b.String()
 }
 
+func macAppDirs() []string {
+	dirs := []string{"/Applications", "/System/Applications", "/System/Applications/Utilities"}
+	if h, err := os.UserHomeDir(); err == nil && h != "" {
+		dirs = append(dirs, filepath.Join(h, "Applications"))
+	}
+	return dirs
+}
+
+func macAppInstalled(name string) bool {
+	want := strings.ToLower(strings.TrimSpace(name)) + ".app"
+	for _, dir := range macAppDirs() {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		for _, e := range entries {
+			if strings.EqualFold(e.Name(), want) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func resolveAppName(input string) (string, bool) {
 	key := strings.ToLower(strings.TrimSpace(input))
 	if v, ok := appAliases[key]; ok {
-		if runtime.GOOS == "darwin" {
+		if runtime.GOOS == "darwin" && macAppInstalled(v) {
 			return v, true
 		}
 	}
@@ -1456,13 +1484,7 @@ func resolveAppName(input string) (string, bool) {
 	if want == "" {
 		return "", false
 	}
-	dirs := []string{"/Applications"}
-	if runtime.GOOS == "darwin" {
-		dirs = append(dirs, "/System/Applications", "/System/Applications/Utilities")
-	}
-	if h, err := os.UserHomeDir(); err == nil && h != "" {
-		dirs = append(dirs, filepath.Join(h, "Applications"))
-	}
+	dirs := macAppDirs()
 	best := ""
 	bestScore := 0
 	for _, dir := range dirs {
@@ -1506,7 +1528,7 @@ func OpenApp(ctx context.Context, name string) (string, error) {
 		return "", fmt.Errorf("invalid app name")
 	}
 	for _, c := range input {
-		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == ' ' || c == '_' || c == '-' || c == '.') {
+		if !unicode.IsLetter(c) && !unicode.IsDigit(c) && c != ' ' && c != '_' && c != '-' && c != '.' {
 			return "", fmt.Errorf("invalid app name")
 		}
 	}
@@ -1520,24 +1542,28 @@ func OpenApp(ctx context.Context, name string) (string, error) {
 	if !ok {
 		return "", fmt.Errorf("application not found: %s", truncateRunes(input, 40))
 	}
-	cmd := exec.Command("open", "-a", resolved)
-	if err := cmd.Start(); err != nil {
-		return "", err
-	}
-	if err := cmd.Process.Release(); err != nil {
-		return "", err
+	cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(cctx, "open", "-a", resolved).CombinedOutput()
+	if err != nil {
+		detail := strings.TrimSpace(string(out))
+		if detail == "" {
+			detail = err.Error()
+		}
+		return "", fmt.Errorf("%s uygulaması açılamadı: %s", resolved, truncateRunes(detail, 200))
 	}
 	return resolved, nil
 }
 
 func openAppWindows(ctx context.Context, input string) (string, error) {
 	if resolved, ok := wincompat.FindApp(input); ok {
-		cmd := wincompat.StartCmd(resolved)
-		if err := cmd.Start(); err != nil {
-			return "", err
-		}
-		if err := cmd.Process.Release(); err != nil {
-			return "", err
+		out, err := wincompat.StartCmd(resolved).CombinedOutput()
+		if err != nil {
+			detail := strings.TrimSpace(string(out))
+			if detail == "" {
+				detail = err.Error()
+			}
+			return "", fmt.Errorf("%s uygulaması açılamadı: %s", resolved, truncateRunes(detail, 200))
 		}
 		return resolved, nil
 	}
@@ -1550,12 +1576,10 @@ func openAppLinux(ctx context.Context, input string) (string, error) {
 		if prog == "" {
 			return "", fmt.Errorf("application not runnable: %s", truncateRunes(input, 40))
 		}
-		cmd := exec.CommandContext(ctx, "sh", "-c", prog+" >/dev/null 2>&1 &")
-		if err := cmd.Start(); err != nil {
-			return "", err
-		}
-		if err := cmd.Process.Release(); err != nil {
-			return "", err
+		cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		defer cancel()
+		if err := exec.CommandContext(cctx, "sh", "-c", prog+" >/dev/null 2>&1 &").Run(); err != nil {
+			return "", fmt.Errorf("%s uygulaması açılamadı: %s", app.Name, truncateRunes(err.Error(), 200))
 		}
 		return app.Name, nil
 	}
@@ -2128,10 +2152,12 @@ func OpenFilePath(ctx context.Context, path string) (string, error) {
 	if st.IsDir() {
 		return "", fmt.Errorf("not a file")
 	}
+	cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
 	var cmd *exec.Cmd
 	switch runtime.GOOS {
 	case "darwin":
-		cmd = exec.Command("open", full)
+		cmd = exec.CommandContext(cctx, "open", full)
 	case "linux":
 		cmd = linuxcompat.OpenCmd(full)
 	case "windows":
@@ -2139,11 +2165,12 @@ func OpenFilePath(ctx context.Context, path string) (string, error) {
 	default:
 		return "", fmt.Errorf("unsupported os %s", runtime.GOOS)
 	}
-	if err := cmd.Start(); err != nil {
-		return "", err
-	}
-	if err := cmd.Process.Release(); err != nil {
-		return "", err
+	if out, err := cmd.CombinedOutput(); err != nil {
+		detail := strings.TrimSpace(string(out))
+		if detail == "" {
+			detail = err.Error()
+		}
+		return "", fmt.Errorf("dosya açılamadı: %s", truncateRunes(detail, 200))
 	}
 	return "opened " + full, nil
 }

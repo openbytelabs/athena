@@ -1,0 +1,37 @@
+services:
+  website:
+    build: .
+    container_name: athena-website
+    restart: always
+    ports:
+      - "1122:80"
+    depends_on:
+      stats:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1/"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  stats:
+    build: ./stats
+    container_name: athena-website-stats
+    restart: always
+    ports:
+      - "2211:2211"
+    environment:
+      PORT: "2211"
+      DATA_FILE: /data/stats.json
+    volumes:
+      - stats-data:/data
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:2211/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+
+volumes:
+  stats-data:

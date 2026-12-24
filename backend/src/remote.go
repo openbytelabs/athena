@@ -92,6 +92,10 @@ type remoteRuntime struct {
 	audioSynced  bool
 	micErr       string
 	moveCh       chan remoteMoveJob
+	rtcMu        sync.Mutex
+	rtcConn      *websocket.Conn
+	rtcWriteMu   sync.Mutex
+	rtcSess      *rtcSession
 	pushMu       sync.Mutex
 	pushRunning  bool
 	pushGen      int64
@@ -388,6 +392,7 @@ func (r *remoteRuntime) start(ctx context.Context) {
 	go r.audioLoop(runCtx)
 	go r.micLoop(runCtx)
 	go r.moveWorker(runCtx)
+	go r.webrtcSignalLoop(runCtx)
 }
 
 func (r *remoteRuntime) stop() {
@@ -1373,6 +1378,16 @@ func (r *remoteRuntime) execute(ctx context.Context, action string, params map[s
 			return false, err.Error(), ""
 		}
 		return true, message, ""
+	case "open_url":
+		browser, berr := NewBrowser()
+		if berr != nil {
+			return false, berr.Error(), ""
+		}
+		opened, err := browser.OpenURL(ctx, remoteString(params, "url"), "")
+		if err != nil {
+			return false, err.Error(), ""
+		}
+		return true, opened + " açıldı.", ""
 	case "close_app":
 		name := remoteString(params, "name")
 		if name == "" {
