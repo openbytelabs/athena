@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="tr" data-theme="dark">
+  <head>
+    <meta charset="utf-8">
+    <meta http-equiv="X-UA-Compatible" content="IE=edge">
+    <meta name="viewport" content="width=device-width,initial-scale=1.0,viewport-fit=cover">
+    <meta name="theme-color" content="#000000">
+    <meta name="color-scheme" content="dark light">
+    <meta name="description" content="Project Athena: bilgisayarında çalışan, verilerini cihazında tutan açık kaynak sesli ve yazılı asistan.">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+    <meta name="apple-mobile-web-app-title" content="Project Athena">
+    <link rel="icon" type="image/png" href="/favicon.png">
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png">
+    <link rel="manifest" href="/manifest.webmanifest">
+    <title>Project Athena</title>
+    <script>
+      (function () {
+        var theme = 'dark'
+        try {
+          var stored = localStorage.getItem('athena-theme')
+          if (stored === 'light' || stored === 'dark') theme = stored
+        } catch (error) {
+          theme = 'dark'
+        }
+        document.documentElement.setAttribute('data-theme', theme)
+        var meta = document.querySelector('meta[name="theme-color"]')
+        if (meta) meta.setAttribute('content', theme === 'dark' ? '#000000' : '#ffffff')
+      })()
+    </script>
+  </head>
+  <body>
+    <noscript>
+      <strong>Project Athena için JavaScript gereklidir.</strong>
+    </noscript>
+    <div id="app"></div>
+  </body>
+</html>
